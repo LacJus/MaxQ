@@ -22,7 +22,7 @@ use maxq_sanitizer::{
 use maxq_singbox_compiler::{
     builtin_default_rules_count, compile_singbox_v14, validate_runtime_policy, CompileInput,
 };
-use maxq_storage::{ProfileSummary, StoredProfile, VaultStore};
+use maxq_storage::{LastSelectedTarget, ProfileSummary, StoredProfile, VaultStore};
 use maxq_win_service::protocol::{TunServiceStatus, SERVICE_PROTOCOL_VERSION};
 use serde::Serialize;
 use serde_json::Value;
@@ -38,6 +38,29 @@ pub struct ActiveClashApiSession {
     pub prev_upload_total: u64,
     pub prev_download_total: u64,
     pub prev_sample_at: Option<Instant>,
+    pub proxy_conn_seen: HashMap<String, (u64, u64)>,
+    pub proxy_upload_total: u64,
+    pub proxy_download_total: u64,
+    pub prev_proxy_upload_total: u64,
+    pub prev_proxy_download_total: u64,
+}
+
+impl ActiveClashApiSession {
+    fn new(port: u16, secret: String) -> Self {
+        Self {
+            port,
+            secret,
+            started_at: Instant::now(),
+            prev_upload_total: 0,
+            prev_download_total: 0,
+            prev_sample_at: None,
+            proxy_conn_seen: HashMap::new(),
+            proxy_upload_total: 0,
+            proxy_download_total: 0,
+            prev_proxy_upload_total: 0,
+            prev_proxy_download_total: 0,
+        }
+    }
 }
 
 pub struct AppState {
@@ -126,6 +149,11 @@ pub struct RuntimeTelemetry {
     pub upload_total: u64,
     pub download_total: u64,
     pub active_connections: usize,
+    pub proxy_upload_bps: u64,
+    pub proxy_download_bps: u64,
+    pub proxy_upload_total: u64,
+    pub proxy_download_total: u64,
+    pub proxy_active_connections: usize,
     pub uptime_secs: u64,
     /// Normalized 0..=100 aerodynamic dynamic pressure index ("Max-Q") derived from real throughput & connections.
     pub dynamic_pressure_q: f32,
@@ -858,13 +886,15 @@ async fn start_proxy(
             *guard = Some((profile.id.clone(), node.id.clone(), node.name.clone()));
         }
         if let Ok(mut guard) = state.clash_api_session.lock() {
-            *guard = Some(ActiveClashApiSession {
-                port: policy.clash_api_port,
-                secret: compiled.clash_api_secret.clone(),
-                started_at: Instant::now(),
-                prev_upload_total: 0,
-                prev_download_total: 0,
-                prev_sample_at: None,
+            *guard = Some(ActiveClashApiSession::new(
+                policy.clash_api_port,
+                compiled.clash_api_secret.clone(),
+            ));
+        }
+        if let Ok(store) = state.store.lock() {
+            let _ = store.save_last_selected(&LastSelectedTarget {
+                profile_id: profile_id.clone(),
+                node_id: node_id.clone(),
             });
         }
         return Ok(RuntimeStatus {
@@ -906,14 +936,10 @@ async fn start_proxy(
     }
 
     if let Ok(mut guard) = state.clash_api_session.lock() {
-        *guard = Some(ActiveClashApiSession {
-            port: policy.clash_api_port,
-            secret: compiled.clash_api_secret.clone(),
-            started_at: Instant::now(),
-            prev_upload_total: 0,
-            prev_download_total: 0,
-            prev_sample_at: None,
-        });
+        *guard = Some(ActiveClashApiSession::new(
+            policy.clash_api_port,
+            compiled.clash_api_secret.clone(),
+        ));
     }
 
     let mut status = sup.status();
@@ -958,6 +984,13 @@ async fn start_proxy(
                 return Err(format!("启用 Windows 系统代理失败：{e}"));
             }
         }
+    }
+    drop(sup);
+    if let Ok(store) = state.store.lock() {
+        let _ = store.save_last_selected(&LastSelectedTarget {
+            profile_id: profile_id.clone(),
+            node_id: node_id.clone(),
+        });
     }
     Ok(status)
 }
@@ -1024,6 +1057,18 @@ async fn reset_system_proxy(state: State<'_, AppState>) -> Result<String, String
     Ok("已强制关闭 Windows 系统代理并刷新 WinINet 网络配置，浏览器可立即直连恢复。".to_string())
 }
 
+fn is_proxied_chains(chains: &[Value]) -> bool {
+    !chains.is_empty()
+        && chains.iter().any(|c| {
+            c.as_str().is_some_and(|s| {
+                !matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "" | "direct" | "block" | "dns-out" | "reject"
+                )
+            })
+        })
+}
+
 /// Queries the local loopback Clash API (`/connections`) strictly from Rust with Bearer auth
 /// (never exposing the Clash API secret to the WebView) and computes live throughput & Max-Q index.
 #[tauri::command]
@@ -1068,36 +1113,100 @@ async fn get_runtime_telemetry(state: State<'_, AppState>) -> Result<RuntimeTele
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
 
+    let conns_slice: &[Value] = root
+        .get("connections")
+        .and_then(|v| v.as_array())
+        .map(|v| v.as_slice())
+        .unwrap_or(&[]);
+    let active_connections = conns_slice.len();
+
+    let mut proxy_active_connections = 0usize;
+    let mut proxied_samples: Vec<(&str, u64, u64)> = Vec::new();
+    for c in conns_slice {
+        let chains: &[Value] = c
+            .get("chains")
+            .and_then(|v| v.as_array())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        if is_proxied_chains(chains) {
+            proxy_active_connections += 1;
+            let id = c.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if !id.is_empty() {
+                let up = c.get("upload").and_then(|v| v.as_u64()).unwrap_or(0);
+                let down = c.get("download").and_then(|v| v.as_u64()).unwrap_or(0);
+                proxied_samples.push((id, up, down));
+            }
+        }
+    }
+
     let now = Instant::now();
-    let (upload_bps, download_bps) = {
+    let (
+        upload_bps,
+        download_bps,
+        proxy_upload_bps,
+        proxy_download_bps,
+        proxy_upload_total,
+        proxy_download_total,
+    ) = {
         let mut guard = state.clash_api_session.lock().map_err(|e| e.to_string())?;
-        if let Some(sess) = guard.as_mut() {
-            let rates = if let Some(prev_at) = sess.prev_sample_at {
+        if let Some(sess) = guard.as_mut().filter(|s| s.secret == secret) {
+            let mut next_proxy_conn_seen: HashMap<String, (u64, u64)> =
+                HashMap::with_capacity(proxied_samples.len());
+            for &(id, up, down) in &proxied_samples {
+                let (prev_u, prev_d) = sess.proxy_conn_seen.get(id).copied().unwrap_or((0, 0));
+                sess.proxy_upload_total = sess
+                    .proxy_upload_total
+                    .saturating_add(up.saturating_sub(prev_u));
+                sess.proxy_download_total = sess
+                    .proxy_download_total
+                    .saturating_add(down.saturating_sub(prev_d));
+                next_proxy_conn_seen.insert(id.to_string(), (up, down));
+            }
+            sess.proxy_conn_seen = next_proxy_conn_seen;
+            sess.proxy_upload_total = sess.proxy_upload_total.min(upload_total);
+            sess.proxy_download_total = sess.proxy_download_total.min(download_total);
+
+            let (u_bps, d_bps, pu_bps, pd_bps) = if let Some(prev_at) = sess.prev_sample_at {
                 let dt = now.duration_since(prev_at).as_secs_f64().max(0.25);
                 let du = upload_total.saturating_sub(sess.prev_upload_total) as f64;
                 let dd = download_total.saturating_sub(sess.prev_download_total) as f64;
-                ((du / dt) as u64, (dd / dt) as u64)
+                let u_bps = (du / dt) as u64;
+                let d_bps = (dd / dt) as u64;
+
+                let dpu = sess
+                    .proxy_upload_total
+                    .saturating_sub(sess.prev_proxy_upload_total) as f64;
+                let dpd = sess
+                    .proxy_download_total
+                    .saturating_sub(sess.prev_proxy_download_total) as f64;
+                let pu_bps = ((dpu / dt) as u64).min(u_bps);
+                let pd_bps = ((dpd / dt) as u64).min(d_bps);
+                (u_bps, d_bps, pu_bps, pd_bps)
             } else {
-                (0, 0)
+                (0, 0, 0, 0)
             };
+
             sess.prev_upload_total = upload_total;
             sess.prev_download_total = download_total;
+            sess.prev_proxy_upload_total = sess.proxy_upload_total;
+            sess.prev_proxy_download_total = sess.proxy_download_total;
             sess.prev_sample_at = Some(now);
-            rates
+
+            (
+                u_bps,
+                d_bps,
+                pu_bps,
+                pd_bps,
+                sess.proxy_upload_total,
+                sess.proxy_download_total,
+            )
         } else {
-            (0, 0)
+            (0, 0, 0, 0, 0, 0)
         }
     };
 
-    let conns_arr = root
-        .get("connections")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let active_connections = conns_arr.len();
-
-    let mut recent_connections = Vec::with_capacity(conns_arr.len().min(15));
-    for c in conns_arr.iter().rev().take(15) {
+    let mut recent_connections = Vec::with_capacity(conns_slice.len().min(15));
+    for c in conns_slice.iter().rev().take(15) {
         let meta = c.get("metadata").unwrap_or(&Value::Null);
         let host = meta
             .get("host")
@@ -1165,6 +1274,11 @@ async fn get_runtime_telemetry(state: State<'_, AppState>) -> Result<RuntimeTele
         upload_total,
         download_total,
         active_connections,
+        proxy_upload_bps,
+        proxy_download_bps,
+        proxy_upload_total,
+        proxy_download_total,
+        proxy_active_connections,
         uptime_secs: started_at.elapsed().as_secs(),
         dynamic_pressure_q,
         recent_connections,
@@ -1334,6 +1448,29 @@ fn update_runtime_policy(
         .save_runtime_policy(&policy)
         .map_err(|e| e.to_string())?;
     store.load_runtime_policy().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_last_selected_node(
+    state: State<'_, AppState>,
+) -> Result<Option<LastSelectedTarget>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.load_last_selected().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_last_selected_node(
+    state: State<'_, AppState>,
+    profile_id: String,
+    node_id: String,
+) -> Result<(), String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store
+        .save_last_selected(&LastSelectedTarget {
+            profile_id,
+            node_id,
+        })
+        .map_err(|e| e.to_string())
 }
 
 fn resolve_bundled_binary(app: &tauri::App, bin_name: &str) -> Option<PathBuf> {
@@ -1586,6 +1723,8 @@ pub fn run() {
             get_runtime_logs,
             get_runtime_policy,
             update_runtime_policy,
+            get_last_selected_node,
+            set_last_selected_node,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MaxQ desktop application")

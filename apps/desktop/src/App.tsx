@@ -6,6 +6,7 @@ import {
   Command,
   Copy,
   Cpu,
+  Crosshair,
   Edit3,
   Gauge,
   Globe,
@@ -30,6 +31,7 @@ import {
   Terminal,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import { api, isTauriRuntime } from "./api";
 import { AboutView } from "./components/AboutView";
@@ -47,6 +49,7 @@ import type {
   AccentFlavor,
   BatchPinSummary,
   BuiltinRulesInfo,
+  LastSelectedTarget,
   NodeConfig,
   ProbeNodeResult,
   ProfileSummary,
@@ -151,7 +154,7 @@ function tlsBadge(node: NodeConfig) {
 
 const DEFAULT_ABOUT: AboutInfo = {
   app_name: "MaxQ",
-  app_version: "1.0.0",
+  app_version: "1.5.0",
   engine_brand: "JaxCore · sing-box",
   core_version: "1.14.4",
   creator: "JucStudio · Neon",
@@ -164,7 +167,31 @@ const DEFAULT_ABOUT: AboutInfo = {
   pinned_spki_nodes: 0,
 };
 
-const EMPTY_HISTORY: SpeedSample[] = Array.from({ length: 28 }, () => ({ up: 0, down: 0 }));
+const EMPTY_TELEMETRY: RuntimeTelemetry = {
+  connected: false,
+  upload_bps: 0,
+  download_bps: 0,
+  upload_total: 0,
+  download_total: 0,
+  active_connections: 0,
+  uptime_secs: 0,
+  dynamic_pressure_q: 0,
+  recent_connections: [],
+  proxy_upload_bps: 0,
+  proxy_download_bps: 0,
+  proxy_upload_total: 0,
+  proxy_download_total: 0,
+  proxy_active_connections: 0,
+};
+
+const EMPTY_HISTORY: SpeedSample[] = Array.from({ length: 28 }, () => ({
+  totalBps: 0,
+  proxyBps: 0,
+  up: 0,
+  down: 0,
+  proxyUp: 0,
+  proxyDown: 0,
+}));
 
 function loadPref<T extends string>(key: string, fallback: T): T {
   try {
@@ -175,15 +202,59 @@ function loadPref<T extends string>(key: string, fallback: T): T {
   }
 }
 
+function loadInitialAccent(): AccentFlavor {
+  try {
+    const migrated = localStorage.getItem("maxq.accent.v15");
+    const saved = localStorage.getItem("maxq.accent") as AccentFlavor | null;
+    if (!migrated) {
+      localStorage.setItem("maxq.accent.v15", "1");
+      if (!saved || saved === "periwinkle") {
+        localStorage.setItem("maxq.accent", "grape");
+        return "grape";
+      }
+    }
+    if (saved === "grape" || saved === "periwinkle" || saved === "glacier" || saved === "lilac") {
+      return saved;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return "grape";
+}
+
+function loadLocalLastSelected(): LastSelectedTarget | null {
+  try {
+    const raw = localStorage.getItem("maxq.lastSelected");
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LastSelectedTarget>;
+    if (typeof parsed.profile_id === "string" && typeof parsed.node_id === "string") {
+      return { profile_id: parsed.profile_id, node_id: parsed.node_id };
+    }
+  } catch {
+    // ignore malformed localStorage
+  }
+  return null;
+}
+
+function saveLocalLastSelected(target: LastSelectedTarget | null) {
+  try {
+    if (!target) {
+      localStorage.removeItem("maxq.lastSelected");
+    } else {
+      localStorage.setItem("maxq.lastSelected", JSON.stringify(target));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export default function App() {
   const inTauri = isTauriRuntime();
   const [tab, setTab] = useState<Tab>("nodes");
 
-  // Theme & Fun Lab Preferences (persisted locally)
+  // Theme & Fun Lab Preferences (persisted locally — Grape Soda default in v1.5)
   const [theme, setTheme] = useState<ThemeMode>(() => loadPref<ThemeMode>("maxq.theme", "light"));
-  const [accent, setAccent] = useState<AccentFlavor>(() =>
-    loadPref<AccentFlavor>("maxq.accent", "periwinkle")
-  );
+  const [accent, setAccent] = useState<AccentFlavor>(() => loadInitialAccent());
   const [soundEnabled, setSoundEnabled] = useState<boolean>(
     () => loadPref<"on" | "off">("maxq.sound", "off") === "on"
   );
@@ -194,6 +265,12 @@ export default function App() {
   // Core Vault & Runtime State
   const [profiles, setProfiles] = useState<ProfileSummary[]>([]);
   const [selectedProfileId, setSelectedProfileId] = useState<string | null>(null);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(
+    () => loadLocalLastSelected()?.node_id ?? null
+  );
+  const [lastUsedTarget, setLastUsedTarget] = useState<LastSelectedTarget | null>(() =>
+    loadLocalLastSelected()
+  );
   const [profile, setProfile] = useState<StoredProfile | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
@@ -214,17 +291,7 @@ export default function App() {
     system_proxy_enabled: false,
     tun_active: false,
   });
-  const [telemetry, setTelemetry] = useState<RuntimeTelemetry>({
-    connected: false,
-    upload_bps: 0,
-    download_bps: 0,
-    upload_total: 0,
-    download_total: 0,
-    active_connections: 0,
-    uptime_secs: 0,
-    dynamic_pressure_q: 0,
-    recent_connections: [],
-  });
+  const [telemetry, setTelemetry] = useState<RuntimeTelemetry>(EMPTY_TELEMETRY);
   const [speedHistory, setSpeedHistory] = useState<SpeedSample[]>(EMPTY_HISTORY);
   const [logs, setLogs] = useState<string[]>([]);
   const [logFilter, setLogFilter] = useState("");
@@ -259,6 +326,8 @@ export default function App() {
   const tabRef = useRef<Tab>(tab);
   const lastPollWallMsRef = useRef<number>(Date.now());
   const hiddenTickCounterRef = useRef<number>(0);
+  const initialHydratedRef = useRef<boolean>(false);
+  const nodeCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   // Import Modal State
   const [importOpen, setImportOpen] = useState(false);
@@ -312,6 +381,19 @@ export default function App() {
     setToast({ kind, text });
   }, []);
 
+  const persistSelectedNode = useCallback(
+    (profileId: string, nodeId: string) => {
+      const target: LastSelectedTarget = { profile_id: profileId, node_id: nodeId };
+      setSelectedNodeId(nodeId);
+      setLastUsedTarget(target);
+      saveLocalLastSelected(target);
+      if (inTauri) {
+        api.setLastSelectedNode(profileId, nodeId).catch(() => {});
+      }
+    },
+    [inTauri]
+  );
+
   const triggerLaunch = useCallback(() => {
     setLaunchKey((k) => k + 1);
     if (soundEnabled) playSoftTone("launch");
@@ -331,7 +413,7 @@ export default function App() {
   const refreshAll = async () => {
     if (!inTauri) return;
     try {
-      const [list, st, pol, l, br, tunSt, ab] = await Promise.all([
+      const [list, st, pol, l, br, tunSt, ab, persistedLast] = await Promise.all([
         api.listProfiles(),
         api.getRuntimeStatus(),
         api.getRuntimePolicy(),
@@ -339,6 +421,7 @@ export default function App() {
         api.getBuiltinRulesInfo(),
         api.getTunServiceStatus(),
         api.getAboutInfo(),
+        api.getLastSelectedNode().catch(() => null),
       ]);
       wasRunningRef.current = st.running;
       setProfiles(list);
@@ -349,17 +432,45 @@ export default function App() {
       setTunService(tunSt);
       setAboutInfo(ab);
 
-      const targetId = selectedProfileId ?? list[0]?.id ?? null;
+      const resolvedLast = persistedLast ?? loadLocalLastSelected();
+      if (resolvedLast) {
+        setLastUsedTarget(resolvedLast);
+        saveLocalLastSelected(resolvedLast);
+      }
+
+      // On first hydration after launch, restore the active or last-used profile automatically
+      let targetId: string | null = selectedProfileId;
+      if (!initialHydratedRef.current) {
+        initialHydratedRef.current = true;
+        if (st.active_profile_id && list.some((p) => p.id === st.active_profile_id)) {
+          targetId = st.active_profile_id;
+        } else if (resolvedLast?.profile_id && list.some((p) => p.id === resolvedLast.profile_id)) {
+          targetId = resolvedLast.profile_id;
+        } else {
+          targetId = list[0]?.id ?? null;
+        }
+      } else if (!targetId || !list.some((p) => p.id === targetId)) {
+        targetId = list[0]?.id ?? null;
+      }
+
       if (targetId && list.some((p) => p.id === targetId)) {
         setSelectedProfileId(targetId);
         const full = await api.getProfile(targetId);
         setProfile(full);
-      } else if (list[0]) {
-        setSelectedProfileId(list[0].id);
-        const full = await api.getProfile(list[0].id);
-        setProfile(full);
+
+        // Pre-select last-used / active node inside this profile so user doesn't have to hunt for it
+        const usableNodes = full.nodes.filter((n) => !n.is_metadata_node);
+        const hasNode = (id?: string | null) => Boolean(id && usableNodes.some((n) => n.id === id));
+        if (st.running && hasNode(st.active_node_id)) {
+          setSelectedNodeId(st.active_node_id!);
+        } else if (resolvedLast && resolvedLast.profile_id === full.id && hasNode(resolvedLast.node_id)) {
+          setSelectedNodeId(resolvedLast.node_id);
+        } else if (!hasNode(selectedNodeId)) {
+          setSelectedNodeId(usableNodes[0]?.id ?? null);
+        }
       } else {
         setSelectedProfileId(null);
+        setSelectedNodeId(null);
         setProfile(null);
       }
     } catch (err) {
@@ -449,11 +560,19 @@ export default function App() {
         if (l !== null) {
           setLogs(l);
         }
+        const up = st.running ? tel.upload_bps : 0;
+        const down = st.running ? tel.download_bps : 0;
+        const proxyUp = st.running ? tel.proxy_upload_bps : 0;
+        const proxyDown = st.running ? tel.proxy_download_bps : 0;
         setSpeedHistory((prev) => [
           ...prev.slice(-27),
           {
-            up: st.running ? tel.upload_bps : 0,
-            down: st.running ? tel.download_bps : 0,
+            totalBps: up + down,
+            proxyBps: proxyUp + proxyDown,
+            up,
+            down,
+            proxyUp,
+            proxyDown,
           },
         ]);
       } catch {
@@ -507,6 +626,21 @@ export default function App() {
       );
     });
   }, [proxyNodes, protoFilter, searchQuery]);
+
+  const selectedNode = useMemo(() => {
+    if (!proxyNodes.length) return null;
+    return proxyNodes.find((n) => n.id === selectedNodeId) ?? proxyNodes[0] ?? null;
+  }, [proxyNodes, selectedNodeId]);
+
+  const scrollToSelectedNode = useCallback(() => {
+    if (!selectedNode) return;
+    setSearchQuery("");
+    setProtoFilter("all");
+    requestAnimationFrame(() => {
+      const el = nodeCardRefs.current[selectedNode.id];
+      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }, [selectedNode]);
 
   const filteredLogs = useMemo(() => {
     const q = logFilter.trim().toLowerCase();
@@ -667,6 +801,7 @@ export default function App() {
 
   const handleStartNode = async (node: NodeConfig) => {
     if (!profile || proxyBusyRef.current) return;
+    persistSelectedNode(profile.id, node.id);
     proxyBusyRef.current = true;
     userStopRef.current = false;
     try {
@@ -699,17 +834,7 @@ export default function App() {
       const st = await api.stopProxy();
       wasRunningRef.current = st.running;
       setStatus(st);
-      setTelemetry({
-        connected: false,
-        upload_bps: 0,
-        download_bps: 0,
-        upload_total: 0,
-        download_total: 0,
-        active_connections: 0,
-        uptime_secs: 0,
-        dynamic_pressure_q: 0,
-        recent_connections: [],
-      });
+      setTelemetry(EMPTY_TELEMETRY);
       if (soundEnabled) playSoftTone("disconnect");
       showToast("info", "已断开连接并恢复网络设置");
     } catch (err) {
@@ -731,17 +856,7 @@ export default function App() {
       const st = await api.getRuntimeStatus();
       wasRunningRef.current = st.running;
       setStatus(st);
-      setTelemetry({
-        connected: false,
-        upload_bps: 0,
-        download_bps: 0,
-        upload_total: 0,
-        download_total: 0,
-        active_connections: 0,
-        uptime_secs: 0,
-        dynamic_pressure_q: 0,
-        recent_connections: [],
-      });
+      setTelemetry(EMPTY_TELEMETRY);
       if (soundEnabled) playSoftTone("disconnect");
       showToast("ok", msg);
     } catch (err) {
@@ -916,7 +1031,11 @@ export default function App() {
   ];
 
   return (
-    <div className="flex h-screen overflow-hidden" style={{ backgroundColor: "var(--mq-bg)", color: "var(--mq-ink)" }}>
+    <div className="flex h-screen flex-col overflow-hidden" style={{ backgroundColor: "var(--mq-bg)", color: "var(--mq-ink)" }}>
+      {/* v1.5 Signature Grape Soda Ambient Spectrum Bar */}
+      <div className="mq-top-spectrum" aria-hidden="true" />
+
+      <div className="flex min-h-0 flex-1 overflow-hidden">
       {/* Left Brand & Navigation Rail */}
       <aside className="mq-rail flex w-60 shrink-0 flex-col justify-between p-4">
         <div className="space-y-4">
@@ -926,6 +1045,7 @@ export default function App() {
               <MaxQLogo
                 size={38}
                 interactive
+                running={status.running}
                 onClick={handleLogoTap}
                 title="MaxQ — 连点 5 次触发隐藏升空彩蛋"
               />
@@ -951,12 +1071,16 @@ export default function App() {
             </div>
           </div>
 
-          {/* Compact Live Power Status Card */}
+          {/* Compact Live Power Status Card (with 1-click quick-connect to pre-selected node when idle) */}
           <div
-            className="rounded-2xl border p-3 transition-colors"
+            className={`rounded-2xl border p-3 transition-colors ${status.running ? "mq-card-active" : ""}`}
             style={{
               backgroundColor: status.running ? "var(--mq-card)" : "var(--mq-subtle)",
-              borderColor: status.running ? "var(--mq-accent)" : "var(--mq-border)",
+              borderColor: status.running
+                ? "var(--mq-accent)"
+                : selectedNode
+                ? "var(--mq-border-strong)"
+                : "var(--mq-border)",
             }}
           >
             <div className="flex items-center justify-between gap-2">
@@ -970,14 +1094,24 @@ export default function App() {
                   )}
                   <span
                     className="relative inline-flex h-2 w-2 rounded-full"
-                    style={{ backgroundColor: status.running ? "var(--mq-ok)" : "var(--mq-ink-3)" }}
+                    style={{
+                      backgroundColor: status.running
+                        ? "var(--mq-ok)"
+                        : selectedNode
+                        ? "var(--mq-accent)"
+                        : "var(--mq-ink-3)",
+                    }}
                   />
                 </span>
                 <span className="truncate text-xs font-semibold" style={{ color: "var(--mq-ink)" }}>
-                  {status.running ? status.active_node_name || "运行中" : "内核待命"}
+                  {status.running
+                    ? status.active_node_name || "运行中"
+                    : selectedNode
+                    ? selectedNode.name
+                    : "内核待命"}
                 </span>
               </div>
-              {status.running && (
+              {status.running ? (
                 <button
                   onClick={handleStopProxy}
                   title="断开连接"
@@ -989,6 +1123,16 @@ export default function App() {
                 >
                   <Power className="h-3.5 w-3.5" />
                 </button>
+              ) : (
+                selectedNode && (
+                  <button
+                    onClick={() => handleStartNode(selectedNode)}
+                    title={`一键连接上次勾选节点：${selectedNode.name}`}
+                    className="mq-btn mq-btn-primary shrink-0 rounded-lg p-1.5"
+                  >
+                    <Power className="h-3.5 w-3.5" />
+                  </button>
+                )
               )}
             </div>
             <div className="mt-1.5 flex items-center justify-between text-[11px]" style={{ color: "var(--mq-ink-3)" }}>
@@ -997,6 +1141,8 @@ export default function App() {
                   ? status.tun_active
                     ? "TUN 虚拟网卡接管"
                     : "系统代理已启用"
+                  : selectedNode
+                  ? "已默认勾选 · 点击秒连"
                   : "选定节点即可秒连"}
               </span>
               {status.running && (
@@ -1247,12 +1393,12 @@ export default function App() {
               </kbd>
             </button>
 
-            {/* Quick Light / Dark Periwinkle Toggle */}
+            {/* Quick Light / Dark Grape Soda Toggle */}
             <button
               onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
               className="mq-btn mq-subtle rounded-xl p-2"
               style={{ color: "var(--mq-accent)" }}
-              title={theme === "light" ? "切换至暮色鸢尾深色模式" : "切换至晴岚浅蓝紫浅色模式"}
+              title={theme === "light" ? "切换至午夜紫穹深色模式" : "切换至轻雾葡萄浅色模式"}
             >
               {theme === "light" ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
             </button>
@@ -1418,6 +1564,141 @@ export default function App() {
                 </div>
               ) : (
                 <>
+                  {/* Grape Soda Aurora Quick-Connect Bar for Last-Used / Default-Checked Node */}
+                  {selectedNode && (() => {
+                    const selActive = status.running && status.active_node_id === selectedNode.id;
+                    const selBadge = tlsBadge(selectedNode);
+                    const SelBadgeIcon = selBadge.icon;
+                    const selLat = latencies[selectedNode.id];
+                    const isRemembered =
+                      lastUsedTarget?.profile_id === profile.id &&
+                      lastUsedTarget?.node_id === selectedNode.id;
+                    return (
+                      <div className="mq-aurora-banner mq-enter flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3">
+                        {/* Effervescent Grape Soda Fizz Accents */}
+                        <span
+                          aria-hidden="true"
+                          className="mq-fizz-spark absolute right-24 top-2 h-1.5 w-1.5 rounded-full"
+                          style={{ backgroundColor: "var(--mq-accent-vivid)" }}
+                        />
+                        <span
+                          aria-hidden="true"
+                          className="mq-fizz-spark absolute right-12 bottom-2 h-1 w-1 rounded-full"
+                          style={{ backgroundColor: "var(--mq-accent)", animationDelay: "1.4s" }}
+                        />
+
+                        <div className="relative z-10 flex min-w-0 items-center gap-3">
+                          <span className="mq-check-badge h-8 w-8 shrink-0 rounded-xl">
+                            {selActive ? (
+                              <Zap className="h-4 w-4" />
+                            ) : (
+                              <Check className="h-4 w-4 stroke-[2.5]" />
+                            )}
+                          </span>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className="rounded-md px-1.5 py-0.5 text-[10px] font-bold tracking-wide"
+                                style={{
+                                  backgroundColor: selActive
+                                    ? "var(--mq-ok-bg)"
+                                    : "var(--mq-accent-soft)",
+                                  color: selActive ? "var(--mq-ok)" : "var(--mq-accent-ink)",
+                                }}
+                              >
+                                {selActive
+                                  ? "当前运行中"
+                                  : isRemembered
+                                  ? "上次使用 · 默认已勾选"
+                                  : "默认已勾选"}
+                              </span>
+                              <span
+                                className="truncate text-sm font-bold"
+                                style={{ color: "var(--mq-ink)" }}
+                              >
+                                {selectedNode.name}
+                              </span>
+                              <span
+                                className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase"
+                                style={{
+                                  backgroundColor: "var(--mq-card)",
+                                  color: "var(--mq-ink-2)",
+                                  border: "1px solid var(--mq-border)",
+                                }}
+                              >
+                                {protocolLabel(selectedNode.protocol.type)}
+                              </span>
+                            </div>
+                            <div
+                              className="font-mono-tabular mt-0.5 flex flex-wrap items-center gap-2 text-[11px]"
+                              style={{ color: "var(--mq-ink-2)" }}
+                            >
+                              <span className="truncate">
+                                {selectedNode.dial_override_server
+                                  ? `${selectedNode.dial_override_server} (${selectedNode.server})`
+                                  : selectedNode.server}
+                                :{selectedNode.server_port}
+                              </span>
+                              <span
+                                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold"
+                                style={{ backgroundColor: selBadge.bg, color: selBadge.color }}
+                              >
+                                <SelBadgeIcon className="h-2.5 w-2.5" /> {selBadge.label}
+                              </span>
+                              {typeof selLat === "number" && (
+                                <span
+                                  className="font-semibold"
+                                  style={{
+                                    color:
+                                      selLat < 100
+                                        ? "var(--mq-ok)"
+                                        : selLat < 220
+                                        ? "var(--mq-accent-ink)"
+                                        : "var(--mq-warn)",
+                                  }}
+                                >
+                                  {selLat} ms
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="relative z-10 flex shrink-0 items-center gap-2">
+                          <button
+                            onClick={scrollToSelectedNode}
+                            title="在下方节点列表中定位此节点"
+                            className="mq-btn mq-panel flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-medium"
+                            style={{ color: "var(--mq-ink-2)" }}
+                          >
+                            <Crosshair className="h-3.5 w-3.5" style={{ color: "var(--mq-accent)" }} />
+                            定位
+                          </button>
+                          {selActive ? (
+                            <button
+                              onClick={handleStopProxy}
+                              className="mq-btn flex items-center gap-1.5 rounded-xl px-4 py-1.5 text-xs font-semibold"
+                              style={{
+                                backgroundColor: "var(--mq-danger-bg)",
+                                color: "var(--mq-danger)",
+                                border: "1px solid var(--mq-danger-border)",
+                              }}
+                            >
+                              <Power className="h-3.5 w-3.5" /> 断开连接
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => handleStartNode(selectedNode)}
+                              className="mq-btn mq-btn-primary flex items-center gap-1.5 rounded-xl px-4 py-1.5 text-xs font-semibold"
+                            >
+                              <Zap className="h-3.5 w-3.5" /> 一键连接
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {/* Filter & Batch Action Bar */}
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex flex-wrap items-center gap-2">
@@ -1484,24 +1765,64 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Clean Flat Node Cards Grid */}
+                  {/* Clean Flat Node Cards Grid (with Pre-Selected Checkmark & Kinetic Motion) */}
                   <div className="grid gap-3 md:grid-cols-2">
                     {filteredNodes.map((node) => {
                       const badge = tlsBadge(node);
                       const BadgeIcon = badge.icon;
                       const isActive = status.running && status.active_node_id === node.id;
+                      const isSelected = selectedNode?.id === node.id;
+                      const isLastUsed =
+                        lastUsedTarget?.profile_id === profile.id &&
+                        lastUsedTarget?.node_id === node.id;
                       const lat = latencies[node.id];
                       const spki = node.tls.trust_record?.spki_sha256_b64;
 
                       return (
                         <div
                           key={node.id}
-                          className={`flex flex-col justify-between gap-3 rounded-2xl p-4 ${
-                            isActive ? "mq-card-active" : "mq-card"
+                          ref={(el) => {
+                            nodeCardRefs.current[node.id] = el;
+                          }}
+                          onClick={() => persistSelectedNode(profile.id, node.id)}
+                          className={`mq-stagger-in flex cursor-pointer flex-col justify-between gap-3 rounded-2xl p-4 ${
+                            isActive
+                              ? "mq-card-active"
+                              : isSelected
+                              ? "mq-card-selected"
+                              : "mq-card"
                           }`}
                         >
                           <div className="flex items-start justify-between gap-3">
-                            <div className="flex min-w-0 items-start gap-3">
+                            <div className="flex min-w-0 items-start gap-2.5">
+                              {/* Tactile Selection Checkmark Toggle */}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  persistSelectedNode(profile.id, node.id);
+                                }}
+                                aria-label={isSelected ? "已默认勾选此节点" : "勾选为默认节点"}
+                                title={
+                                  isSelected
+                                    ? "已勾选（下次启动将自动预选）"
+                                    : "勾选此节点（下次启动自动预选）"
+                                }
+                                className={`mt-1.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full transition-all ${
+                                  isSelected ? "mq-check-badge" : ""
+                                }`}
+                                style={
+                                  isSelected
+                                    ? undefined
+                                    : {
+                                        border: "1.5px solid var(--mq-border-strong)",
+                                        backgroundColor: "var(--mq-card)",
+                                      }
+                                }
+                              >
+                                {isSelected && <Check className="h-3 w-3 stroke-[3]" />}
+                              </button>
+
                               {spki ? (
                                 <SpkiSigil
                                   seed={spki}
@@ -1537,6 +1858,27 @@ export default function App() {
                                   >
                                     {protocolLabel(node.protocol.type)}
                                   </span>
+                                  {isActive ? (
+                                    <span
+                                      className="rounded-md px-1.5 py-0.5 text-[10px] font-bold"
+                                      style={{
+                                        backgroundColor: "var(--mq-ok-bg)",
+                                        color: "var(--mq-ok)",
+                                      }}
+                                    >
+                                      运行中
+                                    </span>
+                                  ) : isSelected ? (
+                                    <span
+                                      className="rounded-md px-1.5 py-0.5 text-[10px] font-bold"
+                                      style={{
+                                        backgroundColor: "var(--mq-accent-soft)",
+                                        color: "var(--mq-accent-ink)",
+                                      }}
+                                    >
+                                      {isLastUsed ? "上次使用" : "已勾选"}
+                                    </span>
+                                  ) : null}
                                 </div>
                                 <div
                                   className="font-mono-tabular mt-1 truncate text-[11px]"
@@ -1553,7 +1895,10 @@ export default function App() {
 
                             {/* Latency Badge */}
                             <button
-                              onClick={() => handleTestLatency(node)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleTestLatency(node);
+                              }}
                               title="测试 TCP 握手延迟"
                               className="font-mono-tabular mq-btn shrink-0 rounded-lg px-2 py-1 text-[11px] font-semibold"
                               style={{
@@ -1592,7 +1937,10 @@ export default function App() {
                               {node.tls.enabled &&
                                 (!node.tls.reality || node.tls.verify_mode.mode === "pinned_spki") && (
                                   <button
-                                    onClick={() => handleProbeNode(node)}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleProbeNode(node);
+                                    }}
                                     className="mq-btn mq-subtle rounded-lg px-2.5 py-1.5 text-xs font-medium"
                                     style={{ color: "var(--mq-ink-2)" }}
                                   >
@@ -1601,7 +1949,10 @@ export default function App() {
                                 )}
                               {isActive ? (
                                 <button
-                                  onClick={handleStopProxy}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleStopProxy();
+                                  }}
                                   className="mq-btn rounded-lg px-3.5 py-1.5 text-xs font-semibold"
                                   style={{
                                     backgroundColor: "var(--mq-danger-bg)",
@@ -1612,7 +1963,10 @@ export default function App() {
                                 </button>
                               ) : (
                                 <button
-                                  onClick={() => handleStartNode(node)}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleStartNode(node);
+                                  }}
                                   className="mq-btn mq-btn-primary rounded-lg px-3.5 py-1.5 text-xs font-semibold"
                                 >
                                   连接
@@ -1834,8 +2188,14 @@ export default function App() {
                   {profile && (
                     <button
                       onClick={async () => {
-                        await api.deleteProfile(profile.id);
+                        const deletedId = profile.id;
+                        await api.deleteProfile(deletedId);
+                        if (lastUsedTarget?.profile_id === deletedId) {
+                          setLastUsedTarget(null);
+                          saveLocalLastSelected(null);
+                        }
                         setSelectedProfileId(null);
+                        setSelectedNodeId(null);
                         await refreshAll();
                       }}
                       className="mq-btn flex items-center gap-1 rounded-xl px-3 py-1.5 text-xs font-semibold"
@@ -1966,11 +2326,18 @@ export default function App() {
             <div className="mq-enter mx-auto max-w-3xl space-y-5">
               {/* Theme & Aesthetic Customization */}
               <section className="mq-panel space-y-4 rounded-2xl p-6">
-                <div className="flex items-center gap-2">
-                  <Palette className="h-4 w-4" style={{ color: "var(--mq-accent)" }} />
-                  <h2 className="text-sm font-semibold" style={{ color: "var(--mq-ink)" }}>
-                    外观定制 · 扁平灵动浅蓝紫主题
-                  </h2>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Palette className="h-4 w-4" style={{ color: "var(--mq-accent)" }} />
+                    <h2 className="text-sm font-semibold" style={{ color: "var(--mq-ink)" }}>
+                      外观定制 · Grape Soda 葡萄汽水视觉系统 (v1.5)
+                    </h2>
+                  </div>
+                  <div
+                    className="hidden h-2.5 w-20 rounded-full sm:block"
+                    style={{ background: "var(--gradient-grape-soda-h)" }}
+                    title="Grape Soda 5-Stop Spectrum"
+                  />
                 </div>
 
                 <div className="grid gap-3 sm:grid-cols-2">
@@ -1985,10 +2352,10 @@ export default function App() {
                   >
                     <div>
                       <div className="text-xs font-bold" style={{ color: "var(--mq-ink)" }}>
-                        晴岚蓝紫 · Light（推荐）
+                        轻雾葡萄 · Light（推荐）
                       </div>
                       <div className="mt-0.5 text-[11px]" style={{ color: "var(--mq-ink-2)" }}>
-                        清透瓷白 + 柔雾浅蓝紫，清爽灵动
+                        清透薰衣草白 + 葡萄汽水渐层光晕
                       </div>
                     </div>
                     <Sun className="h-4 w-4" style={{ color: "var(--mq-accent)" }} />
@@ -2005,10 +2372,10 @@ export default function App() {
                   >
                     <div>
                       <div className="text-xs font-bold" style={{ color: "var(--mq-ink)" }}>
-                        暮色鸢尾 · Twilight
+                        午夜紫穹 · Cosmic Dark
                       </div>
                       <div className="mt-0.5 text-[11px]" style={{ color: "var(--mq-ink-2)" }}>
-                        柔和靛蓝夜色，夜间低眩光护眼
+                        深邃星云茄紫 + 霓虹薰衣草高对比护眼
                       </div>
                     </div>
                     <Moon className="h-4 w-4" style={{ color: "var(--mq-accent-2)" }} />
@@ -2019,18 +2386,35 @@ export default function App() {
                   <div className="mb-2 text-xs font-medium" style={{ color: "var(--mq-ink-2)" }}>
                     主色氛围调色盘
                   </div>
-                  <div className="grid grid-cols-3 gap-2.5">
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                     {(
                       [
-                        { id: "periwinkle", name: "晴岚蓝紫", c1: "#6B7CFF", c2: "#9281FF" },
-                        { id: "glacier", name: "冰川雾蓝", c1: "#5588FF", c2: "#769EFF" },
-                        { id: "lilac", name: "丁香浅紫", c1: "#8574FF", c2: "#A98BFF" },
-                      ] as Array<{ id: AccentFlavor; name: string; c1: string; c2: string }>
+                        {
+                          id: "grape",
+                          name: "葡萄汽水 · 默认",
+                          grad: "linear-gradient(135deg, #F3E8FF 0%, #C084FC 35%, #9333EA 70%, #6B21A8 100%)",
+                        },
+                        {
+                          id: "periwinkle",
+                          name: "晴岚蓝紫 · 经典",
+                          grad: "linear-gradient(135deg, #6B7CFF, #9281FF)",
+                        },
+                        {
+                          id: "glacier",
+                          name: "冰川雾蓝",
+                          grad: "linear-gradient(135deg, #5588FF, #769EFF)",
+                        },
+                        {
+                          id: "lilac",
+                          name: "丁香浅紫",
+                          grad: "linear-gradient(135deg, #8574FF, #A98BFF)",
+                        },
+                      ] as Array<{ id: AccentFlavor; name: string; grad: string }>
                     ).map((fl) => (
                       <button
                         key={fl.id}
                         onClick={() => setAccent(fl.id)}
-                        className="mq-btn flex items-center gap-2.5 rounded-xl border px-3 py-2.5 text-xs font-semibold"
+                        className="mq-btn flex items-center gap-2 rounded-xl border px-3 py-2.5 text-xs font-semibold"
                         style={
                           accent === fl.id
                             ? {
@@ -2046,10 +2430,10 @@ export default function App() {
                         }
                       >
                         <span
-                          className="h-4 w-4 rounded-full"
-                          style={{ background: `linear-gradient(135deg, ${fl.c1}, ${fl.c2})` }}
+                          className="h-4 w-4 shrink-0 rounded-full border border-white/30"
+                          style={{ background: fl.grad }}
                         />
-                        {fl.name}
+                        <span className="truncate">{fl.name}</span>
                       </button>
                     ))}
                   </div>
@@ -2198,6 +2582,7 @@ export default function App() {
             />
           )}
         </main>
+      </div>
       </div>
 
       {/* Modals, Drawers & Playful Overlays */}

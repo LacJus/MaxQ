@@ -43,6 +43,12 @@ pub struct StoredProfile {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LastSelectedTarget {
+    pub profile_id: String,
+    pub node_id: String,
+}
+
 /// Persistent SQLite store for MaxQ canonical IR profiles, nodes, and TOFU Trust Vault.
 /// Uses bundled SQLite with WAL mode so Windows builds require zero external DLLs.
 pub struct VaultStore {
@@ -349,6 +355,11 @@ impl VaultStore {
         if affected == 0 {
             return Err(StorageError::NotFound(format!("profile {profile_id}")));
         }
+        if let Ok(Some(last)) = self.load_last_selected() {
+            if last.profile_id == profile_id {
+                let _ = self.clear_last_selected();
+            }
+        }
         Ok(())
     }
 
@@ -429,6 +440,36 @@ impl VaultStore {
             "INSERT INTO kv_settings (key, value_json) VALUES ('runtime_policy', ?1)
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
             params![json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_last_selected(&self) -> Result<Option<LastSelectedTarget>, StorageError> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value_json FROM kv_settings WHERE key = 'last_selected_target'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(json.and_then(|j| serde_json::from_str::<LastSelectedTarget>(&j).ok()))
+    }
+
+    pub fn save_last_selected(&self, target: &LastSelectedTarget) -> Result<(), StorageError> {
+        let json = serde_json::to_string(target)?;
+        self.conn.execute(
+            "INSERT INTO kv_settings (key, value_json) VALUES ('last_selected_target', ?1)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_last_selected(&self) -> Result<(), StorageError> {
+        self.conn.execute(
+            "DELETE FROM kv_settings WHERE key = 'last_selected_target'",
+            [],
         )?;
         Ok(())
     }
@@ -573,5 +614,83 @@ mod tests {
             store.clear_node_pin("nonexistent-node"),
             Err(StorageError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn persists_overwrites_and_clears_last_selected_target() {
+        let mut store = VaultStore::open_in_memory().unwrap();
+
+        // Initially absent
+        assert_eq!(store.load_last_selected().unwrap(), None);
+
+        let make_import = |name: &str, host: &str| {
+            let node = NodeConfig::new(
+                name,
+                host,
+                443,
+                ProtocolConfig::Trojan {
+                    password: "pw".into(),
+                },
+            );
+            let node_id = node.id.clone();
+            let import = SanitizedImport {
+                format: ImportFormat::ShareLinks,
+                nodes: vec![node],
+                rules: vec![],
+                general: GeneralSettings::default(),
+                hosts: vec![],
+                report: ImportSecurityReport::default(),
+                parse_warnings: vec![],
+            };
+            (node_id, import)
+        };
+
+        let (node_a, import_a) = make_import("Node-A", "a.example.com");
+        let (node_b, import_b) = make_import("Node-B", "b.example.com");
+        let profile_a = store.save_sanitized_import("Profile A", &import_a).unwrap();
+        let profile_b = store.save_sanitized_import("Profile B", &import_b).unwrap();
+
+        // Save and roundtrip
+        let target_a = LastSelectedTarget {
+            profile_id: profile_a.clone(),
+            node_id: node_a.clone(),
+        };
+        store.save_last_selected(&target_a).unwrap();
+        assert_eq!(store.load_last_selected().unwrap(), Some(target_a));
+
+        // Overwrite with target B
+        let target_b = LastSelectedTarget {
+            profile_id: profile_b.clone(),
+            node_id: node_b.clone(),
+        };
+        store.save_last_selected(&target_b).unwrap();
+        assert_eq!(store.load_last_selected().unwrap(), Some(target_b.clone()));
+
+        // Deleting an unrelated profile preserves last_selected_target
+        store.delete_profile(&profile_a).unwrap();
+        assert_eq!(store.load_last_selected().unwrap(), Some(target_b));
+
+        // Deleting the referenced profile clears last_selected_target
+        store.delete_profile(&profile_b).unwrap();
+        assert_eq!(store.load_last_selected().unwrap(), None);
+
+        // Explicit clear works cleanly
+        let target_c = LastSelectedTarget {
+            profile_id: "p-c".into(),
+            node_id: "n-c".into(),
+        };
+        store.save_last_selected(&target_c).unwrap();
+        store.clear_last_selected().unwrap();
+        assert_eq!(store.load_last_selected().unwrap(), None);
+
+        // Malformed JSON degrades safely to Ok(None) instead of failing startup
+        store
+            .conn
+            .execute(
+                "INSERT INTO kv_settings (key, value_json) VALUES ('last_selected_target', '{not-valid-json')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(store.load_last_selected().unwrap(), None);
     }
 }

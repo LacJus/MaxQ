@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { Compass, Eraser, Play, Radar, RefreshCw, ShieldCheck } from "lucide-react";
 import type { LiveConnectionItem, NodeConfig } from "../types";
 import { formatBytes } from "./TelemetryRibbon";
@@ -47,6 +47,10 @@ export function OrbitalRadar({
   onCloseConnections,
 }: OrbitalRadarProps) {
   const [hovered, setHovered] = useState<OrbitDot | null>(null);
+  const uid = useId();
+  const sweepGradId = `${uid}-sweep`;
+  const hubGradId = `${uid}-hub`;
+  const coreWashId = `${uid}-wash`;
 
   const dots = useMemo<OrbitDot[]>(() => {
     const cx = 160;
@@ -55,26 +59,26 @@ export function OrbitalRadar({
       const lat = latencies[node.id];
       const angle = stableAngle(node.id, idx, Math.min(nodes.length, 36));
       let radius = 128;
-      let color = "#8E97C2";
+      let color = "var(--mq-ink-muted)";
       let orbitLabel = "待测速轨道";
 
       if (typeof lat === "number") {
         if (lat < 80) {
           radius = 38 + (lat / 80) * 26;
-          color = "#10B981";
+          color = "var(--mq-ok)";
           orbitLabel = "LEO 近地低延迟";
         } else if (lat < 180) {
           radius = 68 + ((lat - 80) / 100) * 32;
-          color = "#6B7CFF";
+          color = "var(--mq-accent)";
           orbitLabel = "MEO 标准轨道";
         } else {
           radius = 104 + Math.min(1, (lat - 180) / 300) * 30;
-          color = "#D97706";
+          color = "var(--mq-warn)";
           orbitLabel = "GEO 远地高延迟";
         }
       } else if (lat === "err") {
         radius = 140;
-        color = "#E11D48";
+        color = "var(--mq-danger)";
         orbitLabel = "超时 / 不可达";
       }
 
@@ -102,7 +106,7 @@ export function OrbitalRadar({
 
   return (
     <div className="mq-enter mx-auto grid max-w-6xl gap-5 lg:grid-cols-12">
-      {/* Left: Interactive Flat Orbital Latency Radar */}
+      {/* Left: Interactive Grape Soda Orbital Latency Radar */}
       <section className="mq-panel flex flex-col justify-between rounded-2xl p-5 lg:col-span-6">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -134,13 +138,32 @@ export function OrbitalRadar({
             aria-label="MaxQ Orbital Latency Radar"
           >
             <defs>
-              <linearGradient id="mqSweepGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stopColor="var(--mq-accent)" stopOpacity="0.28" />
-                <stop offset="100%" stopColor="var(--mq-accent-2)" stopOpacity="0" />
+              {/* Grape Soda Radar Sweep Cone */}
+              <linearGradient id={sweepGradId} x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stopColor="var(--mq-accent-vivid)" stopOpacity="0.44" />
+                <stop offset="52%" stopColor="var(--mq-accent)" stopOpacity="0.18" />
+                <stop offset="100%" stopColor="var(--mq-accent-deep)" stopOpacity="0" />
+              </linearGradient>
+
+              {/* Soft Radial Wash for Inner Orbital Field */}
+              <radialGradient id={coreWashId} cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stopColor="var(--mq-accent-vivid)" stopOpacity="0.22" />
+                <stop offset="58%" stopColor="var(--mq-accent-soft)" stopOpacity="0.45" />
+                <stop offset="100%" stopColor="var(--mq-accent-soft)" stopOpacity="0" />
+              </radialGradient>
+
+              {/* Core MaxQ Hub Gradient */}
+              <linearGradient id={hubGradId} x1="148" y1="148" x2="172" y2="172" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stopColor="var(--mq-accent-vivid)" />
+                <stop offset="55%" stopColor="var(--mq-accent)" />
+                <stop offset="100%" stopColor="var(--mq-accent-deep)" />
               </linearGradient>
             </defs>
 
-            {/* Concentric Flat Orbit Rings */}
+            {/* Ambient Core Orbital Glow Field */}
+            <circle cx="160" cy="160" r="140" fill={`url(#${coreWashId})`} />
+
+            {/* Concentric Orbital Rings */}
             {[140, 102, 66, 34].map((r, i) => (
               <circle
                 key={r}
@@ -148,16 +171,35 @@ export function OrbitalRadar({
                 cy="160"
                 r={r}
                 fill={i === 3 ? "var(--mq-accent-soft)" : "none"}
-                fillOpacity={i === 3 ? 0.55 : 0}
-                stroke="var(--mq-border-strong)"
-                strokeDasharray={i === 0 ? "3 4" : undefined}
-                strokeWidth="1"
+                fillOpacity={i === 3 ? 0.65 : 0}
+                stroke={i === 2 ? "var(--mq-accent)" : "var(--mq-border-strong)"}
+                strokeOpacity={i === 2 ? 0.45 : i === 0 ? 0.65 : 0.72}
+                strokeDasharray={i === 0 ? "3 4" : i === 3 ? "2 3" : undefined}
+                strokeWidth={i === 2 ? "1.15" : "1"}
               />
             ))}
 
-            {/* Crosshairs */}
+            {/* Crosshairs & Cardinal Precision Ticks */}
             <line x1="20" y1="160" x2="300" y2="160" stroke="var(--mq-border)" strokeWidth="1" />
             <line x1="160" y1="20" x2="160" y2="300" stroke="var(--mq-border)" strokeWidth="1" />
+            {[
+              [160, 16, 160, 24],
+              [160, 296, 160, 304],
+              [16, 160, 24, 160],
+              [296, 160, 304, 160],
+            ].map(([x1, y1, x2, y2], idx) => (
+              <line
+                key={idx}
+                x1={x1}
+                y1={y1}
+                x2={x2}
+                y2={y2}
+                stroke="var(--mq-accent)"
+                strokeOpacity="0.6"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+              />
+            ))}
 
             {/* Orbit Labels */}
             <text x="164" y="99" fontSize="9" fill="var(--mq-ink-3)" className="font-mono-tabular">
@@ -170,12 +212,12 @@ export function OrbitalRadar({
               DEEP
             </text>
 
-            {/* Sweeping Radar Beam when scanning or connected */}
+            {/* Sweeping Grape Soda Radar Beam when scanning or connected */}
             {(scanning || connected) && (
-              <g className="mq-radar-sweep" opacity={scanning ? 0.95 : 0.35}>
+              <g className="mq-radar-sweep" opacity={scanning ? 0.96 : 0.48}>
                 <path
                   d="M160 160 L160 20 A140 140 0 0 1 268 72 Z"
-                  fill="url(#mqSweepGrad)"
+                  fill={`url(#${sweepGradId})`}
                 />
                 <line
                   x1="160"
@@ -183,25 +225,46 @@ export function OrbitalRadar({
                   x2="160"
                   y2="20"
                   stroke="var(--mq-accent)"
-                  strokeWidth="1.5"
+                  strokeWidth="1.75"
+                  strokeLinecap="round"
                 />
+                <circle cx="160" cy="20" r="2.2" fill="var(--mq-accent-vivid)" />
               </g>
             )}
 
             {/* Core MaxQ Hub */}
-            <circle cx="160" cy="160" r="10" fill="var(--mq-accent)" />
+            {connected && (
+              <circle
+                cx="160"
+                cy="160"
+                r="14"
+                fill="none"
+                stroke="var(--mq-accent-vivid)"
+                strokeOpacity="0.45"
+                strokeWidth="1.5"
+                className="mq-beacon-lock"
+              />
+            )}
+            <circle
+              cx="160"
+              cy="160"
+              r="11"
+              fill={`url(#${hubGradId})`}
+              stroke="var(--mq-card)"
+              strokeWidth="1.5"
+            />
             <text
               x="160"
               y="163.5"
               textAnchor="middle"
-              fontSize="9"
+              fontSize="9.5"
               fontWeight="700"
               fill="#FFFFFF"
             >
               Q
             </text>
 
-            {/* Node Satellites */}
+            {/* Node Satellites & Beacon Lock-On Halos */}
             {dots.map((dot) => {
               const isActive = dot.node.id === activeNodeId;
               const isHover = hovered?.node.id === dot.node.id;
@@ -213,14 +276,40 @@ export function OrbitalRadar({
                   onClick={() => onSelectNode(dot.node)}
                   className="cursor-pointer"
                 >
+                  {/* Active Target Lock-On Halo & Expanding Pulse Ring */}
                   {isActive && (
+                    <>
+                      <circle
+                        cx={dot.x}
+                        cy={dot.y}
+                        r="14"
+                        fill="var(--mq-accent-soft)"
+                        fillOpacity="0.55"
+                        stroke="var(--mq-accent-vivid)"
+                        strokeWidth="1.4"
+                        className="mq-beacon-lock"
+                      />
+                      <circle
+                        cx={dot.x}
+                        cy={dot.y}
+                        r="11.5"
+                        fill="none"
+                        stroke="var(--mq-accent)"
+                        strokeWidth="1.6"
+                        strokeDasharray="3 2.5"
+                      />
+                    </>
+                  )}
+                  {/* Subtle Hover Reticle */}
+                  {!isActive && isHover && (
                     <circle
                       cx={dot.x}
                       cy={dot.y}
-                      r="11"
-                      fill="none"
-                      stroke="var(--mq-accent)"
-                      strokeWidth="2"
+                      r="10"
+                      fill="var(--mq-accent-soft)"
+                      fillOpacity="0.55"
+                      stroke="var(--mq-accent-vivid)"
+                      strokeWidth="1.2"
                     />
                   )}
                   <circle
@@ -231,6 +320,7 @@ export function OrbitalRadar({
                     stroke="var(--mq-card)"
                     strokeWidth="1.8"
                   />
+                  {isActive && <circle cx={dot.x} cy={dot.y} r="2" fill="#FFFFFF" />}
                 </g>
               );
             })}
@@ -328,7 +418,7 @@ export function OrbitalRadar({
               return (
                 <div
                   key={`${c.id}-${i}`}
-                  className="mq-subtle flex items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-xs"
+                  className="mq-subtle mq-stagger-in flex items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-xs"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">

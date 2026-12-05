@@ -4,6 +4,7 @@ import type {
   BatchPinSummary,
   BuiltinRulesInfo,
   HostEntry,
+  LastSelectedTarget,
   NodeConfig,
   ProbeNodeResult,
   ProfileSummary,
@@ -96,4 +97,10 @@ export const api = {
 
   updateRuntimePolicy: (policy: RuntimePolicy) =>
     invoke<RuntimePolicy>("update_runtime_policy", { policy }),
+
+  getLastSelectedNode: () =>
+    invoke<LastSelectedTarget | null>("get_last_selected_node"),
+
+  setLastSelectedNode: (profileId: string, nodeId: string) =>
+    invoke<void>("set_last_selected_node", { profileId, nodeId }),
 };

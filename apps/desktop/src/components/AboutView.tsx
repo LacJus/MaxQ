@@ -7,6 +7,7 @@ import {
   Heart,
   Layers,
   Lock,
+  Palette,
   Rocket,
   ShieldCheck,
   Sparkles,
@@ -25,6 +26,14 @@ interface AboutViewProps {
   onCopyDiagnostics: () => Promise<void>;
 }
 
+const GRAPE_SODA_SWATCHES = [
+  { stop: "0% FROM", hex: "#F3E8FF", name: "Lavender Mist", ink: "#2E1065" },
+  { stop: "25%", hex: "#C084FC", name: "Violet Glow", ink: "#2E1065" },
+  { stop: "50% VIA", hex: "#9333EA", name: "Grape Soda", ink: "#FFFFFF" },
+  { stop: "75%", hex: "#6B21A8", name: "Royal Plum", ink: "#F3E8FF" },
+  { stop: "100% TO", hex: "#2E1065", name: "Cosmic Aubergine", ink: "#F3E8FF" },
+] as const;
+
 export function AboutView({
   about,
   soundEnabled,
@@ -34,6 +43,7 @@ export function AboutView({
 }: AboutViewProps) {
   const [sigilInput, setSigilInput] = useState("MaxQ-JaxCore-JucStudio-Neon");
   const [copied, setCopied] = useState(false);
+  const [copiedSwatch, setCopiedSwatch] = useState<string | null>(null);
 
   const handleCopy = async () => {
     await onCopyDiagnostics();
@@ -41,16 +51,40 @@ export function AboutView({
     setTimeout(() => setCopied(false), 1800);
   };
 
+  const handleCopySwatch = async (hex: string) => {
+    try {
+      await navigator.clipboard.writeText(hex);
+    } catch {
+      // Ignore clipboard permission errors in restricted contexts
+    }
+    setCopiedSwatch(hex);
+    setTimeout(() => setCopiedSwatch((prev) => (prev === hex ? null : prev)), 1500);
+  };
+
   return (
     <div className="mq-enter mx-auto max-w-5xl space-y-5">
-      {/* Brand Hero Showcase Card */}
-      <section className="mq-panel relative overflow-hidden rounded-2xl p-6 sm:p-8">
+      {/* Brand Hero Showcase Card — Grape Soda Aurora Banner */}
+      <section className="mq-aurora-banner rounded-2xl p-6 sm:p-8">
+        {/* Decorative Effervescent Grape Soda Fizz Sparks */}
+        <span
+          className="mq-fizz-spark absolute right-14 top-10 h-2 w-2 rounded-full"
+          style={{ backgroundColor: "#C084FC", animationDelay: "0ms" }}
+        />
+        <span
+          className="mq-fizz-spark absolute right-28 top-16 h-1.5 w-1.5 rounded-full"
+          style={{ backgroundColor: "#9333EA", animationDelay: "900ms" }}
+        />
+        <span
+          className="mq-fizz-spark absolute right-8 top-24 h-2.5 w-2.5 rounded-full"
+          style={{ backgroundColor: "#F3E8FF", animationDelay: "1700ms" }}
+        />
         <div
-          className="pointer-events-none absolute -right-12 -top-12 h-52 w-52 rounded-full opacity-25"
+          className="pointer-events-none absolute -right-14 -top-14 h-56 w-56 rounded-full opacity-30"
           style={{
-            background: "radial-gradient(circle, var(--mq-accent) 0%, transparent 70%)",
+            background: "radial-gradient(circle, var(--mq-accent-vivid) 0%, transparent 70%)",
           }}
         />
+
         <div className="relative flex flex-col items-start justify-between gap-6 sm:flex-row sm:items-center">
           <div className="flex items-center gap-5">
             <div className="mq-float">
@@ -71,6 +105,7 @@ export function AboutView({
                   style={{
                     backgroundColor: "var(--mq-accent-soft)",
                     color: "var(--mq-accent-ink)",
+                    border: "1px solid var(--mq-border-strong)",
                   }}
                 >
                   v{about.app_version}
@@ -120,8 +155,80 @@ export function AboutView({
           </div>
         </div>
 
-        {/* Core Attribution Banner (Required Credits) */}
-        <div className="mt-6 grid gap-3 sm:grid-cols-2">
+        {/* Grape Soda v1.5 Brand Identity Palette Swatch Strip */}
+        <div
+          className="relative mt-6 rounded-xl border p-4"
+          style={{
+            backgroundColor: "var(--mq-card)",
+            borderColor: "var(--mq-border)",
+          }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Palette className="h-3.5 w-3.5" style={{ color: "var(--mq-accent)" }} />
+              <span className="text-xs font-semibold" style={{ color: "var(--mq-ink)" }}>
+                Grape Soda v1.5 品牌色阶 · 葡萄汽水五段光谱
+              </span>
+            </div>
+            <span className="font-mono-tabular text-[11px]" style={{ color: "var(--mq-ink-3)" }}>
+              点击色块即可复制 HEX 色值
+            </span>
+          </div>
+
+          {/* Continuous 5-Stop Spectrum Bar */}
+          <div
+            className="mt-2.5 h-2 w-full rounded-full"
+            style={{
+              background:
+                "linear-gradient(90deg, #F3E8FF 0%, #C084FC 25%, #9333EA 50%, #6B21A8 75%, #2E1065 100%)",
+            }}
+          />
+
+          {/* Interactive 5-Stop Swatch Cards */}
+          <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-5">
+            {GRAPE_SODA_SWATCHES.map((swatch) => {
+              const isCopied = copiedSwatch === swatch.hex;
+              return (
+                <button
+                  key={swatch.hex}
+                  type="button"
+                  onClick={() => handleCopySwatch(swatch.hex)}
+                  title={`复制 ${swatch.hex} (${swatch.name})`}
+                  className="mq-btn group flex flex-col items-start rounded-xl border p-2 text-left"
+                  style={{
+                    backgroundColor: "var(--mq-subtle)",
+                    borderColor: isCopied ? "var(--mq-accent)" : "var(--mq-border)",
+                  }}
+                >
+                  <div
+                    className="flex h-8 w-full items-center justify-between rounded-lg px-2 text-[10px] font-semibold"
+                    style={{
+                      backgroundColor: swatch.hex,
+                      color: swatch.ink,
+                      border: swatch.hex === "#F3E8FF" ? "1px solid rgba(147,51,234,0.22)" : undefined,
+                    }}
+                  >
+                    <span className="font-mono-tabular">{swatch.stop}</span>
+                    {isCopied ? (
+                      <Check className="h-3 w-3" />
+                    ) : (
+                      <Copy className="h-2.5 w-2.5 opacity-0 transition-opacity group-hover:opacity-80" />
+                    )}
+                  </div>
+                  <div className="font-mono-tabular mt-1.5 text-[11px] font-bold" style={{ color: "var(--mq-ink)" }}>
+                    {isCopied ? "已复制" : swatch.hex}
+                  </div>
+                  <div className="truncate text-[10px]" style={{ color: "var(--mq-ink-3)" }}>
+                    {swatch.name}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Core Attribution Banner (Required Credits: JaxCore · sing-box & JucStudio · Neon) */}
+        <div className="relative mt-4 grid gap-3 sm:grid-cols-2">
           <div
             className="flex items-center gap-3.5 rounded-xl border p-4"
             style={{
@@ -157,7 +264,7 @@ export function AboutView({
           >
             <div
               className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl"
-              style={{ backgroundColor: "var(--mq-card)", color: "var(--mq-accent-2)" }}
+              style={{ backgroundColor: "var(--mq-card)", color: "var(--mq-accent-vivid)" }}
             >
               <Sparkles className="h-5 w-5" />
             </div>
@@ -169,8 +276,8 @@ export function AboutView({
                 制作者：{about.creator}
               </div>
               <div className="mt-0.5 flex items-center gap-1 text-xs" style={{ color: "var(--mq-ink-2)" }}>
-                <span>晴岚蓝紫扁平灵动设计 · Rust + Tauri v2 全栈架构</span>
-                <Heart className="h-3 w-3" style={{ color: "var(--mq-accent-2)" }} />
+                <span>Grape Soda 灵动视觉设计 · Rust + Tauri v2 全栈架构</span>
+                <Heart className="h-3 w-3" style={{ color: "var(--mq-accent)" }} />
               </div>
             </div>
           </div>
@@ -207,7 +314,7 @@ export function AboutView({
         ].map((card) => {
           const Icon = card.icon;
           return (
-            <div key={card.label} className="mq-panel rounded-2xl p-4">
+            <div key={card.label} className="mq-panel mq-stagger-in rounded-2xl p-4">
               <div className="flex items-center gap-2 text-xs" style={{ color: "var(--mq-ink-3)" }}>
                 <Icon className="h-3.5 w-3.5" style={{ color: "var(--mq-accent)" }} />
                 {card.label}
@@ -302,7 +409,8 @@ export function AboutView({
           <div className="mt-4 flex flex-wrap gap-1.5 text-[11px]">
             {[
               "JaxCore · sing-box",
-              "JucStudio Neon",
+              "JucStudio · Neon",
+              "Grape Soda v1.5",
               "Tauri v2",
               "Rust",
               "React 19",
