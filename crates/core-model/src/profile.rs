@@ -113,6 +113,10 @@ pub struct RuntimePolicy {
     pub remote_dns_server: String,
     /// Direct/bootstrap DNS server IP (used for proxy hostname resolution & direct rules).
     pub direct_dns_server: String,
+    /// User-defined top-priority override rules (e.g. `IP-CIDR,203.0.113.10/32,DIRECT,no-resolve`,
+    /// `PROCESS-NAME,ssh.exe,DIRECT`). Stored exclusively in local vault; never overridden by imports.
+    #[serde(default)]
+    pub custom_rules: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -172,6 +176,7 @@ impl Default for RuntimePolicy {
             ipv6_mode: Ipv6Policy::BlockToPreventLeak,
             remote_dns_server: "1.1.1.1".to_string(),
             direct_dns_server: "223.5.5.5".to_string(),
+            custom_rules: Vec::new(),
         }
     }
 }

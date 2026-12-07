@@ -59,9 +59,209 @@ pub enum CompileError {
     WeakClashApiSecret,
     #[error("Invalid CORS origins: access_control_allow_origin must contain only strict http(s)://host[:port] origins.")]
     UnsafeCorsOrigins,
+    #[error("自定义前置规则第 {line} 行无效：{reason}")]
+    InvalidCustomRule { line: usize, reason: String },
 }
 
-/// Validates and normalizes `RuntimePolicy` ports & DNS settings before persistence or compilation.
+const MAX_CUSTOM_OVERRIDE_RULES: usize = 500;
+const MAX_CUSTOM_RULE_LINE_LEN: usize = 256;
+
+/// Strictly parses and validates user-defined top-priority override rules
+/// (supports Clash YAML `- ` prefix, `#`/`//` comments, `IP-CIDR`, `IP-CIDR6`,
+/// `PROCESS-NAME`, `DOMAIN`, `DOMAIN-SUFFIX`, and `DOMAIN-KEYWORD` with `DIRECT`/`PROXY`/`REJECT`).
+pub fn parse_custom_override_rules(lines: &[String]) -> Result<Vec<RuleEntry>, (usize, String)> {
+    if lines.len() > MAX_CUSTOM_OVERRIDE_RULES {
+        return Err((
+            MAX_CUSTOM_OVERRIDE_RULES + 1,
+            format!("自定义规则最多支持 {MAX_CUSTOM_OVERRIDE_RULES} 行"),
+        ));
+    }
+
+    let mut out = Vec::new();
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        if raw_line.len() > MAX_CUSTOM_RULE_LINE_LEN {
+            return Err((
+                line_no,
+                format!("单行长度不能超过 {MAX_CUSTOM_RULE_LINE_LEN} 字符"),
+            ));
+        }
+        if raw_line.chars().any(|c| c.is_control() && c != '\t') {
+            return Err((line_no, "包含非法控制字符".into()));
+        }
+
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        // Tolerate Clash YAML list item prefix (`- IP-CIDR,...`) and optional quotes
+        if let Some(rest) = line.strip_prefix("- ") {
+            line = rest.trim();
+        }
+        if (line.starts_with('\'') && line.ends_with('\''))
+            || (line.starts_with('"') && line.ends_with('"'))
+        {
+            if line.len() >= 2 {
+                line = line[1..line.len() - 1].trim();
+            }
+        }
+        // Strip trailing inline comment (` # ...`) if present
+        if let Some((before, _)) = line.split_once(" #") {
+            line = before.trim();
+        }
+        if line.is_empty() {
+            continue;
+        }
+
+        let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+        if parts.len() < 3 || parts.len() > 4 {
+            return Err((
+                line_no,
+                "格式应为 `类型,匹配值,DIRECT|PROXY|REJECT[,no-resolve]`（例如 `IP-CIDR,203.0.113.10/32,DIRECT,no-resolve`）".into(),
+            ));
+        }
+
+        let rule_type = parts[0].to_ascii_uppercase();
+        let value = parts[1];
+        let action_str = parts[2].to_ascii_uppercase();
+        let flag = parts.get(3).map(|s| s.to_ascii_lowercase());
+
+        if value.is_empty() {
+            return Err((line_no, "匹配值不能为空".into()));
+        }
+
+        let action = match action_str.as_str() {
+            "DIRECT" => RuleAction::Direct,
+            "PROXY" => RuleAction::Proxy,
+            "REJECT" => RuleAction::Reject,
+            other => {
+                return Err((
+                    line_no,
+                    format!("动作 `{other}` 无效，仅支持 DIRECT / PROXY / REJECT"),
+                ));
+            }
+        };
+
+        let no_resolve = match flag.as_deref() {
+            None => false,
+            Some("no-resolve") => true,
+            Some(other) => {
+                return Err((
+                    line_no,
+                    format!("附加标志 `{other}` 无效，仅支持 `no-resolve`"),
+                ));
+            }
+        };
+
+        let matcher = match rule_type.as_str() {
+            "IP-CIDR" => {
+                let normalized = normalize_and_validate_cidr(value, false)
+                    .map_err(|r| (line_no, r))?;
+                RuleMatch::IpCidr(normalized)
+            }
+            "IP-CIDR6" => {
+                let normalized = normalize_and_validate_cidr(value, true)
+                    .map_err(|r| (line_no, r))?;
+                RuleMatch::IpCidr6(normalized)
+            }
+            "PROCESS-NAME" => {
+                if value.contains('/')
+                    || value.contains('\\')
+                    || value.contains('*')
+                    || value.chars().any(|c| c.is_whitespace())
+                {
+                    return Err((
+                        line_no,
+                        "PROCESS-NAME 应为纯进程文件名（例如 `ssh.exe` 或 `scp.exe`），不能包含路径分隔符或空格".into(),
+                    ));
+                }
+                RuleMatch::ProcessName(value.to_string())
+            }
+            "DOMAIN" => {
+                validate_domain_rule_value(value).map_err(|r| (line_no, r))?;
+                RuleMatch::Domain(value.to_ascii_lowercase())
+            }
+            "DOMAIN-SUFFIX" => {
+                let clean = value.trim_start_matches('.');
+                validate_domain_rule_value(clean).map_err(|r| (line_no, r))?;
+                RuleMatch::DomainSuffix(clean.to_ascii_lowercase())
+            }
+            "DOMAIN-KEYWORD" => {
+                if value.chars().any(|c| c.is_whitespace()) {
+                    return Err((line_no, "DOMAIN-KEYWORD 不能包含空白字符".into()));
+                }
+                RuleMatch::DomainKeyword(value.to_ascii_lowercase())
+            }
+            "FINAL" | "MATCH" => {
+                return Err((
+                    line_no,
+                    "前置自定义规则不支持 FINAL/MATCH，请通过顶部「规则分流 / 全局代理 / 全部直连」切换兜底策略".into(),
+                ));
+            }
+            other => {
+                return Err((
+                    line_no,
+                    format!(
+                        "不支持的规则类型 `{other}`，支持 IP-CIDR / IP-CIDR6 / PROCESS-NAME / DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD"
+                    ),
+                ));
+            }
+        };
+
+        out.push(RuleEntry {
+            matcher,
+            action,
+            no_resolve,
+        });
+    }
+
+    Ok(out)
+}
+
+fn normalize_and_validate_cidr(raw: &str, expect_v6: bool) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let ip: IpAddr = ip_part
+            .parse()
+            .map_err(|_| format!("IP 地址 `{ip_part}` 格式无效"))?;
+        let prefix: u8 = prefix_part
+            .parse()
+            .map_err(|_| format!("CIDR 掩码 `/{prefix_part}` 无效"))?;
+        match ip {
+            IpAddr::V4(_) if !expect_v6 && prefix <= 32 => Ok(format!("{ip}/{prefix}")),
+            IpAddr::V6(_) if prefix <= 128 => Ok(format!("{ip}/{prefix}")),
+            IpAddr::V4(_) if expect_v6 => Err("IP-CIDR6 需要 IPv6 地址，IPv4 请使用 IP-CIDR".into()),
+            _ => Err(format!("CIDR 掩码 `/{prefix}` 超出合法范围")),
+        }
+    } else {
+        let ip: IpAddr = trimmed
+            .parse()
+            .map_err(|_| format!("IP/CIDR `{trimmed}` 格式无效（例如 `203.0.113.10/32`）"))?;
+        match ip {
+            IpAddr::V4(_) if !expect_v6 => Ok(format!("{ip}/32")),
+            IpAddr::V6(_) => Ok(format!("{ip}/128")),
+            IpAddr::V4(_) => Err("IP-CIDR6 需要 IPv6 地址，IPv4 请使用 IP-CIDR".into()),
+        }
+    }
+}
+
+fn validate_domain_rule_value(val: &str) -> Result<(), String> {
+    if val.is_empty()
+        || val.len() > 253
+        || val.starts_with('.')
+        || val.ends_with('.')
+        || val.contains("..")
+        || !val
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    {
+        return Err(format!("域名 `{val}` 格式无效"));
+    }
+    Ok(())
+}
+
+/// Validates and normalizes `RuntimePolicy` ports, DNS settings, and custom override rules
+/// before persistence or compilation.
 pub fn validate_runtime_policy(policy: &RuntimePolicy) -> Result<(), String> {
     if policy.mixed_listen_port < 1024 {
         return Err(format!(
@@ -85,6 +285,8 @@ pub fn validate_runtime_policy(policy: &RuntimePolicy) -> Result<(), String> {
         .map_err(|r| format!("远端 DoH DNS 无效（{}）：{r}", policy.remote_dns_server))?;
     parse_direct_udp_dns_server(&policy.direct_dns_server)
         .map_err(|r| format!("直连 / Bootstrap DNS 无效（{}）：{r}", policy.direct_dns_server))?;
+    parse_custom_override_rules(&policy.custom_rules)
+        .map_err(|(line, reason)| format!("自定义前置规则第 {line} 行无效：{reason}"))?;
     Ok(())
 }
 
@@ -187,7 +389,7 @@ pub struct CompiledConfig {
 /// with zero deprecated fields, Scheme A TLS enforcement, direct-node DNS/IPv6 anti-leak,
 /// category-safe order-preserving rule coalescing, and hardened local Clash API settings.
 pub fn compile_singbox_v14(input: &CompileInput<'_>) -> Result<CompiledConfig, CompileError> {
-    // 0. Validate local listener ports & DNS servers up front
+    // 0. Validate local listener ports, DNS servers, and custom override rules up front
     if input.policy.mixed_listen_port < 1024 || input.policy.clash_api_port < 1024 {
         return Err(CompileError::InvalidPortConfig {
             reason: "mixed_listen_port and clash_api_port must be >= 1024".into(),
@@ -215,6 +417,8 @@ pub fn compile_singbox_v14(input: &CompileInput<'_>) -> Result<CompiledConfig, C
             reason,
         }
     })?;
+    let custom_override_rules = parse_custom_override_rules(&input.policy.custom_rules)
+        .map_err(|(line, reason)| CompileError::InvalidCustomRule { line, reason })?;
 
     // 1. Validate & prepare hardened Clash API secret (>= 32 chars) & strict CORS origins (M-3)
     let clash_api_secret = if input.policy.clash_api_secret.is_empty() {
@@ -235,8 +439,9 @@ pub fn compile_singbox_v14(input: &CompileInput<'_>) -> Result<CompiledConfig, C
         return Err(CompileError::UnsafeCorsOrigins);
     }
 
-    // Resolve effective ruleset according to RoutingMode and RuleSource
-    let (effective_rules, used_builtin_rules): (&[RuleEntry], bool) = match input.policy.routing_mode {
+    // Resolve effective ruleset according to RoutingMode and RuleSource, ALWAYS prepending
+    // user-defined custom override rules at the very top in both Rule and Global modes.
+    let (base_rules, used_builtin_rules): (&[RuleEntry], bool) = match input.policy.routing_mode {
         RoutingMode::Rule => match input.policy.rule_source {
             RuleSource::BuiltinDefault => (builtin_default_rules(), true),
             RuleSource::ProfileOrBuiltin => {
@@ -248,6 +453,24 @@ pub fn compile_singbox_v14(input: &CompileInput<'_>) -> Result<CompiledConfig, C
             }
         },
         RoutingMode::Global | RoutingMode::Direct => (&[], false),
+    };
+
+    let combined_owned: Vec<RuleEntry>;
+    let effective_rules: &[RuleEntry] = match input.policy.routing_mode {
+        RoutingMode::Direct => &[],
+        RoutingMode::Global => &custom_override_rules,
+        RoutingMode::Rule => {
+            if custom_override_rules.is_empty() {
+                base_rules
+            } else {
+                let mut merged =
+                    Vec::with_capacity(custom_override_rules.len() + base_rules.len());
+                merged.extend(custom_override_rules);
+                merged.extend_from_slice(base_rules);
+                combined_owned = merged;
+                &combined_owned
+            }
+        }
     };
 
     // 2. Compile active proxy outbound (enforces Scheme A TLS gate + mandatory TLS + valid endpoint!)
@@ -615,7 +838,7 @@ impl CoalescedRuleBucket {
         if cat == Some(MatcherCategory::IpCidrGroup)
             && !no_resolve
             && !*emitted_resolve_action
-            && routing_mode == RoutingMode::Rule
+            && matches!(routing_mode, RoutingMode::Rule | RoutingMode::Global)
         {
             out.push(json!({
                 "action": "resolve",

@@ -154,7 +154,7 @@ function tlsBadge(node: NodeConfig) {
 
 const DEFAULT_ABOUT: AboutInfo = {
   app_name: "MaxQ",
-  app_version: "1.5.0",
+  app_version: "1.5.1",
   engine_brand: "JaxCore · sing-box",
   core_version: "1.14.4",
   creator: "JucStudio · Neon",
@@ -309,7 +309,14 @@ export default function App() {
     ipv6_mode: "block_to_prevent_leak",
     remote_dns_server: "1.1.1.1",
     direct_dns_server: "223.5.5.5",
+    custom_rules: [],
   });
+
+  // Global Top-Priority Custom Override Rules Editor State
+  const [customRulesDraft, setCustomRulesDraft] = useState("");
+  const [quickRuleKind, setQuickRuleKind] = useState<"ip" | "process" | "domain">("ip");
+  const [quickRuleInput, setQuickRuleInput] = useState("");
+  const customRulesDirtyRef = useRef(false);
 
   // Search, filter, latency & batch actions
   const [searchQuery, setSearchQuery] = useState("");
@@ -656,28 +663,38 @@ export default function App() {
       tunService.version !== aboutInfo.service_protocol_version
   );
 
-  const applyPolicyChange = async (patch: Partial<RuntimePolicy>, reconnectIfRunning = true) => {
+  useEffect(() => {
+    if (!customRulesDirtyRef.current) {
+      setCustomRulesDraft((policy.custom_rules ?? []).join("\n"));
+    }
+  }, [policy.custom_rules]);
+
+  const applyPolicyChange = async (
+    patch: Partial<RuntimePolicy>,
+    reconnectIfRunning = true
+  ): Promise<boolean> => {
     if (proxyBusyRef.current) {
       showToast("info", "代理状态切换中，请稍候...");
-      return;
+      return false;
     }
+    const prevPolicy = policy;
     const nextPolicy: RuntimePolicy = { ...policy, ...patch };
     const mp = nextPolicy.mixed_listen_port;
     const cp = nextPolicy.clash_api_port;
     if (!Number.isInteger(mp) || mp < 1024 || mp > 65535) {
       showToast("err", "Mixed 代理端口必须为 1024–65535 之间的整数");
-      return;
+      return false;
     }
     if (!Number.isInteger(cp) || cp < 1024 || cp > 65535) {
       showToast("err", "Clash API 端口必须为 1024–65535 之间的整数");
-      return;
+      return false;
     }
     if (mp === cp) {
       showToast("err", `Mixed 代理端口与 Clash API 端口不能同为 ${mp}`);
-      return;
+      return false;
     }
     setPolicy(nextPolicy);
-    if (!inTauri) return;
+    if (!inTauri) return true;
     proxyBusyRef.current = true;
     try {
       const saved = await api.updateRuntimePolicy(nextPolicy);
@@ -695,10 +712,78 @@ export default function App() {
       } else {
         showToast("ok", "配置策略已保存");
       }
+      return true;
     } catch (err) {
+      setPolicy(prevPolicy);
       showToast("err", String(err));
+      return false;
     } finally {
       proxyBusyRef.current = false;
+    }
+  };
+
+  const appendCustomRuleLines = (newLines: string[]) => {
+    const existing = customRulesDraft
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    const merged = [...existing];
+    let added = 0;
+    for (const line of newLines) {
+      if (!merged.some((e) => e.toLowerCase() === line.toLowerCase())) {
+        merged.push(line);
+        added += 1;
+      }
+    }
+    customRulesDirtyRef.current = true;
+    setCustomRulesDraft(merged.join("\n"));
+    return added;
+  };
+
+  const handleQuickAddCustomRule = () => {
+    const raw = quickRuleInput.trim();
+    if (!raw) return;
+    let formatted = "";
+    if (quickRuleKind === "ip") {
+      const clean = raw.replace(/^\[|\]$/g, "");
+      const cidr = clean.includes("/")
+        ? clean
+        : clean.includes(":")
+        ? `${clean}/128`
+        : `${clean}/32`;
+      const ruleType = clean.includes(":") ? "IP-CIDR6" : "IP-CIDR";
+      formatted = `${ruleType},${cidr},DIRECT,no-resolve`;
+    } else if (quickRuleKind === "process") {
+      formatted = `PROCESS-NAME,${raw},DIRECT`;
+    } else {
+      const clean = raw.replace(/^\.+/, "");
+      formatted = `DOMAIN-SUFFIX,${clean},DIRECT`;
+    }
+    appendCustomRuleLines([formatted]);
+    setQuickRuleInput("");
+  };
+
+  const handleInsertSshPreset = () => {
+    const added = appendCustomRuleLines([
+      "PROCESS-NAME,ssh.exe,DIRECT",
+      "PROCESS-NAME,scp.exe,DIRECT",
+    ]);
+    if (added > 0) {
+      showToast("info", "已添加本机 ssh.exe / scp.exe 直连规则，点击「保存并热应用」生效");
+    } else {
+      showToast("info", "本机 ssh.exe / scp.exe 直连规则已在列表中");
+    }
+  };
+
+  const handleSaveCustomRules = async () => {
+    const lines = customRulesDraft
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    const ok = await applyPolicyChange({ custom_rules: lines }, true);
+    if (ok) {
+      customRulesDirtyRef.current = false;
+      setCustomRulesDraft(lines.join("\n"));
     }
   };
 
@@ -2171,6 +2256,139 @@ export default function App() {
                     </option>
                     <option value="builtin_default">始终强制使用 MaxQ 内置默认规则</option>
                   </select>
+                </div>
+              </section>
+
+              {/* Global Top-Priority Custom Override Rules Card */}
+              <section className="mq-panel space-y-4 rounded-2xl p-5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <ShieldCheck className="h-4 w-4" style={{ color: "var(--mq-accent)" }} />
+                      <h2 className="text-sm font-semibold" style={{ color: "var(--mq-ink)" }}>
+                        全局置顶自定义规则（Override Rules）
+                      </h2>
+                      <span
+                        className="font-mono-tabular rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                        style={{
+                          backgroundColor: "var(--mq-accent-soft)",
+                          color: "var(--mq-accent-ink)",
+                        }}
+                      >
+                        已生效 {(policy.custom_rules ?? []).filter((l) => l.trim() && !l.trim().startsWith("#") && !l.trim().startsWith("//")).length} 条
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs leading-relaxed" style={{ color: "var(--mq-ink-2)" }}>
+                      永远插入在路由表最顶部，在<strong>规则分流</strong>与<strong>全局代理</strong>模式（系统代理 &amp; TUN）下均优先命中。
+                      兼容 Clash / Shadowrocket 写法（可带 <code className="font-mono-tabular">- </code> 前缀），仅保存在本地，外部订阅无法覆写。
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleInsertSshPreset}
+                    className="mq-btn mq-subtle flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold"
+                    style={{ color: "var(--mq-accent-ink)" }}
+                    title="插入本机 ssh.exe 与 scp.exe 直连规则"
+                  >
+                    <Terminal className="h-3.5 w-3.5" style={{ color: "var(--mq-accent)" }} />
+                    + 本机 SSH / SCP 直连
+                  </button>
+                </div>
+
+                {/* Quick 1-Click Direct Rule Adder */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={quickRuleKind}
+                    onChange={(e) =>
+                      setQuickRuleKind(e.target.value as "ip" | "process" | "domain")
+                    }
+                    className="mq-subtle rounded-xl px-3 py-2 text-xs font-medium focus:outline-none"
+                    style={{ color: "var(--mq-ink)" }}
+                  >
+                    <option value="ip">直连 IP / CIDR</option>
+                    <option value="process">直连进程名 (TUN)</option>
+                    <option value="domain">直连域名后缀</option>
+                  </select>
+                  <input
+                    value={quickRuleInput}
+                    onChange={(e) => setQuickRuleInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleQuickAddCustomRule();
+                      }
+                    }}
+                    placeholder={
+                      quickRuleKind === "ip"
+                        ? "输入 IP 或 CIDR，例如 203.0.113.10 或 203.0.113.0/24"
+                        : quickRuleKind === "process"
+                        ? "输入进程文件名，例如 ssh.exe"
+                        : "输入域名后缀，例如 corp.example"
+                    }
+                    className="font-mono-tabular mq-subtle min-w-[220px] flex-1 rounded-xl px-3.5 py-2 text-xs focus:outline-none"
+                    style={{ color: "var(--mq-ink)" }}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleQuickAddCustomRule}
+                    disabled={!quickRuleInput.trim()}
+                    className="mq-btn mq-subtle flex items-center gap-1 rounded-xl px-3.5 py-2 text-xs font-semibold disabled:opacity-50"
+                    style={{ color: "var(--mq-accent-ink)" }}
+                  >
+                    <Plus className="h-3.5 w-3.5" /> 加入直连
+                  </button>
+                </div>
+
+                {/* Multiline Override Rule Editor */}
+                <div>
+                  <textarea
+                    value={customRulesDraft}
+                    onChange={(e) => {
+                      customRulesDirtyRef.current = true;
+                      setCustomRulesDraft(e.target.value);
+                    }}
+                    rows={5}
+                    spellCheck={false}
+                    placeholder={
+                      "# 每行一条，支持 DIRECT / PROXY / REJECT（注释以 # 开头）\nIP-CIDR,203.0.113.10/32,DIRECT,no-resolve\nPROCESS-NAME,ssh.exe,DIRECT\nPROCESS-NAME,scp.exe,DIRECT"
+                    }
+                    className="font-mono-tabular mq-subtle w-full rounded-xl p-3.5 text-xs leading-relaxed focus:outline-none"
+                    style={{ color: "var(--mq-ink)" }}
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px]" style={{ color: "var(--mq-ink-3)" }}>
+                    支持 <code className="font-mono-tabular">IP-CIDR</code> /{" "}
+                    <code className="font-mono-tabular">IP-CIDR6</code> /{" "}
+                    <code className="font-mono-tabular">PROCESS-NAME</code> /{" "}
+                    <code className="font-mono-tabular">DOMAIN</code> /{" "}
+                    <code className="font-mono-tabular">DOMAIN-SUFFIX</code> /{" "}
+                    <code className="font-mono-tabular">DOMAIN-KEYWORD</code>
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {customRulesDraft.trim().length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          customRulesDirtyRef.current = true;
+                          setCustomRulesDraft("");
+                        }}
+                        className="mq-btn mq-subtle rounded-xl px-3 py-1.5 text-xs font-medium"
+                        style={{ color: "var(--mq-ink-2)" }}
+                      >
+                        清空
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleSaveCustomRules}
+                      className="mq-btn mq-btn-primary rounded-xl px-4 py-1.5 text-xs font-semibold"
+                    >
+                      保存并热应用
+                    </button>
+                  </div>
                 </div>
               </section>
 

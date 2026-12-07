@@ -255,4 +255,5 @@ export interface RuntimePolicy {
   ipv6_mode: "block_to_prevent_leak" | "prefer_ipv4" | "dual_stack";
   remote_dns_server: string;
   direct_dns_server: string;
+  custom_rules: string[];
 }

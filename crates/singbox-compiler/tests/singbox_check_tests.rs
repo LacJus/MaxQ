@@ -546,3 +546,108 @@ fn audit_fixes_quic_utls_dialect_norm_tun_ipv6_host_and_resolve_pass_real_singbo
     );
     verify_with_real_singbox(&compiled_vmess.json, "vmess_ipv6_chacha_spki");
 }
+
+#[test]
+fn custom_override_rules_prepend_in_rule_and_global_modes_and_pass_tun_and_singbox_check() {
+    use maxq_core_model::{ProxyMode, RoutingMode};
+    use maxq_singbox_compiler::validate_runtime_policy;
+
+    let trojan_link =
+        "trojan://secretpass@edge.example.com:443?sni=edge.example.com#Edge-Test";
+    let sanitized = sanitize_import(parse_input(trojan_link).unwrap());
+
+    let mut policy = RuntimePolicy::default();
+    policy.proxy_mode = ProxyMode::Tun;
+    policy.routing_mode = RoutingMode::Rule;
+    policy.custom_rules = vec![
+        "# Direct SSH/SCP & dedicated bastion host".into(),
+        "- IP-CIDR,203.0.113.10/32,DIRECT,no-resolve".into(),
+        "IP-CIDR,198.51.100.25,DIRECT,no-resolve".into(), // bare IPv4 auto-normalized to /32
+        "PROCESS-NAME,ssh.exe,DIRECT".into(),
+        "- PROCESS-NAME,scp.exe,DIRECT".into(),
+        "DOMAIN-SUFFIX,corp.example,DIRECT".into(),
+    ];
+    validate_runtime_policy(&policy).expect("valid custom override rules must pass validation");
+
+    // 1. Rule mode + TUN: custom rules sit at top BEFORE built-in rules & pass real sing-box + win-service validator
+    let compiled_rule = compile_singbox_v14(&CompileInput {
+        active_node: &sanitized.nodes[0],
+        rules: &[],
+        general: &GeneralSettings::default(),
+        approved_hosts: &[],
+        policy: &policy,
+    })
+    .expect("Rule mode compilation with custom_rules must succeed");
+
+    let route_rules = compiled_rule.json["route"]["rules"].as_array().unwrap();
+    let custom_ip_idx = route_rules
+        .iter()
+        .position(|r| {
+            r.get("ip_cidr") == Some(&serde_json::json!(["203.0.113.10/32", "198.51.100.25/32"]))
+                && r["outbound"] == "direct"
+        })
+        .expect("custom IP-CIDR direct rule must be emitted at top");
+    let custom_proc_idx = route_rules
+        .iter()
+        .position(|r| {
+            r.get("process_name") == Some(&serde_json::json!(["ssh.exe", "scp.exe"]))
+                && r["outbound"] == "direct"
+        })
+        .expect("custom PROCESS-NAME direct rule must be emitted");
+    let resolve_idx = route_rules
+        .iter()
+        .position(|r| r.get("action") == Some(&serde_json::json!("resolve")))
+        .expect("resolve action present before built-in CN IP-CIDR rules");
+    assert!(
+        custom_ip_idx < custom_proc_idx && custom_proc_idx < resolve_idx,
+        "custom no-resolve IP-CIDR and PROCESS-NAME rules must stay ahead of built-in resolve/rules"
+    );
+
+    let rule_cfg_str = serde_json::to_string(&compiled_rule.json).unwrap();
+    maxq_win_service::validator::validate_service_config(&rule_cfg_str)
+        .expect("TUN config with custom IP-CIDR + PROCESS-NAME rules must pass hardened validator");
+    verify_with_real_singbox(&compiled_rule.json, "custom_override_rule_mode_tun");
+
+    // 2. Global mode + TUN: custom override rules STILL apply before final=proxy!
+    policy.routing_mode = RoutingMode::Global;
+    let compiled_global = compile_singbox_v14(&CompileInput {
+        active_node: &sanitized.nodes[0],
+        rules: &[],
+        general: &GeneralSettings::default(),
+        approved_hosts: &[],
+        policy: &policy,
+    })
+    .expect("Global mode compilation with custom_rules must succeed");
+
+    let global_rules = compiled_global.json["route"]["rules"].as_array().unwrap();
+    assert!(
+        global_rules.iter().any(|r| {
+            r.get("ip_cidr") == Some(&serde_json::json!(["203.0.113.10/32", "198.51.100.25/32"]))
+                && r["outbound"] == "direct"
+        }),
+        "Global mode must still honor top-priority custom IP-CIDR direct rules"
+    );
+    assert!(
+        global_rules.iter().any(|r| {
+            r.get("process_name") == Some(&serde_json::json!(["ssh.exe", "scp.exe"]))
+                && r["outbound"] == "direct"
+        }),
+        "Global mode must still honor top-priority custom PROCESS-NAME direct rules"
+    );
+    assert_eq!(compiled_global.json["route"]["final"], "proxy");
+
+    let global_cfg_str = serde_json::to_string(&compiled_global.json).unwrap();
+    maxq_win_service::validator::validate_service_config(&global_cfg_str)
+        .expect("Global mode TUN config with custom rules must pass hardened validator");
+    verify_with_real_singbox(&compiled_global.json, "custom_override_global_mode_tun");
+
+    // 3. Invalid custom rule lines are rejected cleanly with line numbers
+    let mut bad_policy = RuntimePolicy::default();
+    bad_policy.custom_rules = vec![
+        "IP-CIDR,203.0.113.10/32,DIRECT,no-resolve".into(),
+        "PROCESS-NAME,C:\\Windows\\ssh.exe,DIRECT".into(),
+    ];
+    let err = validate_runtime_policy(&bad_policy).unwrap_err();
+    assert!(err.contains("第 2 行"), "unexpected error message: {err}");
+}
+
