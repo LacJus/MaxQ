@@ -62,6 +62,8 @@ pub enum ProbeError {
     ImportedPinMismatch { expected: String, observed: String },
     #[error("VLESS Reality 节点使用 Reality 公钥认证，不能绑定常规 TLS SPKI 证书指纹")]
     RealityPinNotSupported,
+    #[error("invalid trust record pin: {0}")]
+    InvalidTrustRecord(String),
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,10 +258,42 @@ pub fn evaluate_probe_against_node(
     }
 }
 
-pub fn apply_confirmed_pin(node: &mut NodeConfig, record: TrustRecord) {
-    if node.tls.reality.is_some() {
+/// Validates that a `TrustRecord` carries a well-formed 32-byte standard Base64 SPKI SHA-256
+/// digest (required by `sing-box` `certificate_public_key_sha256`), an optional valid 64-hex
+/// leaf certificate SHA-256 digest, and a control-char-free SNI.
+pub fn validate_trust_record(record: &TrustRecord) -> Result<(), ProbeError> {
+    let spki = record.spki_sha256_b64.trim();
+    let decoded = STANDARD.decode(spki).map_err(|_| {
+        ProbeError::InvalidTrustRecord("spki_sha256_b64 is not valid standard Base64".into())
+    })?;
+    if decoded.len() != 32 {
+        return Err(ProbeError::InvalidTrustRecord(format!(
+            "spki_sha256_b64 decoded to {} bytes (expected 32)",
+            decoded.len()
+        )));
+    }
+    let cert_hex = record.cert_sha256_hex.trim();
+    if !cert_hex.is_empty()
+        && (cert_hex.len() != 64 || !cert_hex.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err(ProbeError::InvalidTrustRecord(
+            "cert_sha256_hex must be 64 hex chars when present".into(),
+        ));
+    }
+    if record.sni.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ProbeError::InvalidTrustRecord(
+            "sni must not contain whitespace or control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn apply_confirmed_pin(node: &mut NodeConfig, mut record: TrustRecord) {
+    if node.tls.reality.is_some() || validate_trust_record(&record).is_err() {
         return;
     }
+    record.spki_sha256_b64 = record.spki_sha256_b64.trim().to_string();
+    record.cert_sha256_hex = record.cert_sha256_hex.trim().to_ascii_lowercase();
     node.tls.enabled = true;
     let normalized_sni = strip_ip_brackets(&record.sni);
     let sni_is_ip = normalized_sni.parse::<IpAddr>().is_ok();
@@ -611,6 +645,18 @@ impl ServerCertVerifier for CapturingCertVerifier {
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
         let res = rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)?;
+        let matches_leaf = self
+            .captured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .leaf_der
+            .as_deref()
+            .is_some_and(|leaf| leaf == cert.as_ref());
+        if !matches_leaf {
+            return Err(RustlsError::InvalidCertificate(
+                rustls::CertificateError::BadSignature,
+            ));
+        }
         self.sig_verified.store(true, Ordering::Release);
         Ok(res)
     }
@@ -622,6 +668,18 @@ impl ServerCertVerifier for CapturingCertVerifier {
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
         let res = rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)?;
+        let matches_leaf = self
+            .captured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .leaf_der
+            .as_deref()
+            .is_some_and(|leaf| leaf == cert.as_ref());
+        if !matches_leaf {
+            return Err(RustlsError::InvalidCertificate(
+                rustls::CertificateError::BadSignature,
+            ));
+        }
         self.sig_verified.store(true, Ordering::Release);
         Ok(res)
     }
@@ -755,6 +813,42 @@ mod tests {
         // apply_confirmed_pin also refuses to mutate a Reality node
         let rec = probed.into_trust_record(TrustOrigin::TofuProbe);
         apply_confirmed_pin(&mut node, rec);
+        assert_eq!(node.tls.verify_mode, TlsVerifyMode::SystemCa);
+        assert!(node.tls.trust_record.is_none());
+    }
+
+    #[test]
+    fn validates_trust_record_pins_and_blocks_malformed_ipc_records() {
+        let valid = sample_probed("edge.example.com").into_trust_record(TrustOrigin::TofuProbe);
+        assert!(validate_trust_record(&valid).is_ok());
+
+        let mut bad_spki = valid.clone();
+        bad_spki.spki_sha256_b64 = "not-valid-base64!!!".into();
+        assert!(validate_trust_record(&bad_spki).is_err());
+
+        let mut short_spki = valid.clone();
+        short_spki.spki_sha256_b64 = STANDARD.encode([0u8; 16]);
+        assert!(validate_trust_record(&short_spki).is_err());
+
+        let mut bad_cert_hex = valid.clone();
+        bad_cert_hex.cert_sha256_hex = "zzzz".into();
+        assert!(validate_trust_record(&bad_cert_hex).is_err());
+
+        let mut bad_sni = valid.clone();
+        bad_sni.sni = "evil.com\r\n".into();
+        assert!(validate_trust_record(&bad_sni).is_err());
+
+        // apply_confirmed_pin refuses to poison a node with an invalid trust record
+        let mut node = NodeConfig::new(
+            "Test-Node",
+            "edge.example.com",
+            443,
+            ProtocolConfig::Trojan {
+                password: "pw".into(),
+            },
+        );
+        node.tls.enabled = true;
+        apply_confirmed_pin(&mut node, short_spki);
         assert_eq!(node.tls.verify_mode, TlsVerifyMode::SystemCa);
         assert!(node.tls.trust_record.is_none());
     }

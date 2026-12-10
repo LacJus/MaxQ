@@ -36,5 +36,13 @@
   ; 3. Stop, unregister, and remove MaxQTunService + %ProgramData%\MaxQ.
   ${If} ${FileExists} "$INSTDIR\resources\maxq-service.exe"
     nsExec::ExecToLog '"$INSTDIR\resources\maxq-service.exe" uninstall'
+  ${Else}
+    ReadEnvStr $1 "ProgramData"
+    ${If} $1 == ""
+      StrCpy $1 "C:\ProgramData"
+    ${EndIf}
+    ${If} ${FileExists} "$1\MaxQ\service-bin\maxq-service.exe"
+      nsExec::ExecToLog '"$1\MaxQ\service-bin\maxq-service.exe" uninstall'
+    ${EndIf}
   ${EndIf}
 !macroend

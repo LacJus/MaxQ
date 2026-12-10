@@ -24,8 +24,8 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, LUID, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
-    SetNamedSecurityInfoW, SE_FILE_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, SetSecurityInfo,
+    SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, GetSecurityDescriptorDacl, LookupPrivilegeValueW, ACL,
@@ -35,8 +35,9 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, ReadFile, WriteFile, BY_HANDLE_FILE_INFORMATION,
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::JobObjects::{
@@ -50,8 +51,7 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-    ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use crate::protocol::{
@@ -322,15 +322,22 @@ fn install_and_start_service_inner() -> Result<(), String> {
         }
     }
 
-    if !paths_equal_ci(&src_exe, &staged_service) {
-        reject_if_reparse_or_hardlink(&staged_service)?;
-        copy_with_retry(&src_exe, &staged_service, "maxq-service.exe")?;
-        lock_path_owner_and_dacl(&staged_service, SYSTEM_ADMIN_FILE_SDDL)?;
+    let is_self_staged = paths_equal_ci(&src_exe, &staged_service);
+    if !is_self_staged {
+        copy_fresh_locked_file(
+            &src_exe,
+            &staged_service,
+            "maxq-service.exe",
+            SYSTEM_ADMIN_FILE_SDDL,
+        )?;
     }
     if !paths_equal_ci(&src_singbox, &staged_singbox) {
-        reject_if_reparse_or_hardlink(&staged_singbox)?;
-        copy_with_retry(&src_singbox, &staged_singbox, "sing-box.exe")?;
-        lock_path_owner_and_dacl(&staged_singbox, SYSTEM_ADMIN_FILE_SDDL)?;
+        copy_fresh_locked_file(
+            &src_singbox,
+            &staged_singbox,
+            "sing-box.exe",
+            SYSTEM_ADMIN_FILE_SDDL,
+        )?;
     }
 
     // Verify SHA-256 AFTER copying into SYSTEM-only directory to defeat TOCTOU swap (C-4)
@@ -339,39 +346,47 @@ fn install_and_start_service_inner() -> Result<(), String> {
         return Err(err);
     }
 
-    // Record the canonicalized legitimate desktop installation directory in a SYSTEM-only file
-    let gui_root_raw = if src_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("resources"))
-    {
-        src_dir.parent().unwrap_or(src_dir)
-    } else {
-        src_dir
-    };
-    let gui_root = canonicalize_win_path(gui_root_raw);
-    let meta_path = bin_dir.join("authorized-gui-dir.txt");
-    reject_if_reparse_or_hardlink(&meta_path)?;
-    std::fs::write(&meta_path, gui_root.to_string_lossy().as_bytes())
-        .map_err(|e| format!("写入 authorized-gui-dir.txt 失败: {e}"))?;
-    lock_path_owner_and_dacl(&meta_path, SYSTEM_ADMIN_FILE_SDDL)?;
+    // Record the canonicalized legitimate desktop installation directory and GUI binary digest
+    // in SYSTEM-only fresh files (skip updating when re-run directly from `service-bin` so an
+    // admin repair command never clobbers the recorded desktop install directory/SHA-256).
+    if !is_self_staged {
+        let gui_root_raw = if src_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("resources"))
+        {
+            src_dir.parent().unwrap_or(src_dir)
+        } else {
+            src_dir
+        };
+        let gui_root = canonicalize_win_path(gui_root_raw);
+        let meta_path = bin_dir.join("authorized-gui-dir.txt");
+        write_fresh_locked_file(
+            &meta_path,
+            gui_root.to_string_lossy().as_bytes(),
+            "authorized-gui-dir.txt",
+            SYSTEM_ADMIN_FILE_SDDL,
+        )?;
 
-    // Also pin the GUI binary's SHA-256 (if present) so portable user-writable installs cannot be swapped
-    let gui_sha_path = bin_dir.join("authorized-gui-sha256.txt");
-    reject_if_reparse_or_hardlink(&gui_sha_path)?;
-    let gui_candidate = ["MaxQ.exe", "maxq-desktop.exe"]
-        .iter()
-        .map(|name| gui_root.join(name))
-        .find(|p| p.is_file());
-    if let Some(gui_exe) = gui_candidate {
-        reject_if_reparse_or_hardlink(&gui_exe)?;
-        let gui_sha = compute_file_sha256(&gui_exe)
-            .map_err(|e| format!("计算 GUI 二进制 SHA-256 失败: {e}"))?;
-        std::fs::write(&gui_sha_path, gui_sha.as_bytes())
-            .map_err(|e| format!("写入 authorized-gui-sha256.txt 失败: {e}"))?;
-        lock_path_owner_and_dacl(&gui_sha_path, SYSTEM_ADMIN_FILE_SDDL)?;
-    } else if gui_sha_path.exists() {
-        let _ = std::fs::remove_file(&gui_sha_path);
+        // Also pin the GUI binary's SHA-256 (if present) so portable user-writable installs cannot be swapped
+        let gui_sha_path = bin_dir.join("authorized-gui-sha256.txt");
+        let gui_candidate = ["MaxQ.exe", "maxq-desktop.exe"]
+            .iter()
+            .map(|name| gui_root.join(name))
+            .find(|p| p.is_file());
+        if let Some(gui_exe) = gui_candidate {
+            reject_if_reparse_or_hardlink(&gui_exe)?;
+            let gui_sha = compute_file_sha256(&gui_exe)
+                .map_err(|e| format!("计算 GUI 二进制 SHA-256 失败: {e}"))?;
+            write_fresh_locked_file(
+                &gui_sha_path,
+                gui_sha.as_bytes(),
+                "authorized-gui-sha256.txt",
+                SYSTEM_ADMIN_FILE_SDDL,
+            )?;
+        } else if gui_sha_path.exists() {
+            let _ = std::fs::remove_file(&gui_sha_path);
+        }
     }
 
     let service_info = ServiceInfo {
@@ -457,12 +472,18 @@ fn stop_and_uninstall_service_inner() -> Result<(), String> {
         ServiceAccess::STOP | ServiceAccess::DELETE | ServiceAccess::QUERY_STATUS,
     ) {
         let _ = service.stop();
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let stop_started = Instant::now();
+        let deadline = stop_started + Duration::from_secs(8);
+        let mut woke_legacy = false;
         while Instant::now() < deadline {
             if let Ok(st) = service.query_status() {
                 if st.current_state == ServiceState::Stopped {
                     break;
                 }
+            }
+            if !woke_legacy && stop_started.elapsed() >= Duration::from_secs(2) {
+                woke_legacy = true;
+                wake_legacy_named_pipe();
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -532,15 +553,17 @@ fn run_service_loop() -> Result<(), String> {
         service_control_handler::register(SERVICE_NAME, move |control| match control {
             ServiceControl::Stop | ServiceControl::Shutdown => {
                 stop_for_handler.store(true, Ordering::SeqCst);
-                if let Ok(mut rt) = runtime_for_handler.lock() {
-                    rt.stop_singbox();
-                }
+                // Signal stop_event FIRST so ConnectNamedPipe / ReadFile / WriteFile abort immediately
+                // without ever blocking the SCM control handler thread on `runtime.lock()`.
                 if let Ok(guard) = stop_event_for_handler.lock() {
                     if let Some(ev) = guard.as_ref() {
                         unsafe {
                             SetEvent(ev.raw());
                         }
                     }
+                }
+                if let Ok(mut rt) = runtime_for_handler.try_lock() {
+                    rt.stop_singbox();
                 }
                 ServiceControlHandlerResult::NoError
             }
@@ -645,7 +668,13 @@ fn run_service_loop() -> Result<(), String> {
         }
 
         if connected {
-            handle_pipe_client(pipe.raw(), &service_exe, &runtime_dir, &runtime);
+            handle_pipe_client(
+                pipe.raw(),
+                stop_event_raw,
+                &service_exe,
+                &runtime_dir,
+                &runtime,
+            );
             unsafe {
                 DisconnectNamedPipe(pipe.raw());
             }
@@ -707,20 +736,98 @@ fn paths_equal_ci(a: &Path, b: &Path) -> bool {
     norm_a == norm_b
 }
 
-fn copy_with_retry(src: &Path, dst: &Path, label: &str) -> Result<(), String> {
+/// Rejects symlinks/reparse points/hardlinks and unlinks any pre-existing file at `dst`
+/// before creating a brand-new MFT object, defeating Windows pre-opened handle squatting.
+fn remove_existing_regular_file(dst: &Path, label: &str) -> Result<(), String> {
+    reject_if_reparse_or_hardlink(dst)?;
     let mut last_err = String::new();
     for attempt in 0..5 {
-        match std::fs::copy(src, dst) {
-            Ok(_) => return Ok(()),
+        match std::fs::symlink_metadata(dst) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => {
-                last_err = format!("复制 {label} 到 {} 失败: {e}", dst.display());
-                if attempt < 4 {
-                    std::thread::sleep(Duration::from_millis(250));
+                return Err(format!("检查 {label} 目标路径 {} 失败: {e}", dst.display()));
+            }
+            Ok(meta) => {
+                if meta.is_dir() {
+                    return Err(format!(
+                        "目标路径 {} 为目录而非文件，拒绝覆盖",
+                        dst.display()
+                    ));
+                }
+                reject_if_reparse_or_hardlink(dst)?;
+                match std::fs::remove_file(dst) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => {
+                        last_err = format!("移除旧文件 {label} ({}) 失败: {e}", dst.display());
+                        if attempt < 4 {
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                    }
                 }
             }
         }
     }
     Err(last_err)
+}
+
+/// Unlinks any pre-existing file at `dst`, creates a brand-new file with `CREATE_NEW`
+/// (`create_new(true)`), copies bytes from `src`, and atomically locks Owner + DACL via handle.
+fn copy_fresh_locked_file(src: &Path, dst: &Path, label: &str, dacl_sddl: &str) -> Result<(), String> {
+    reject_if_reparse_or_hardlink(src)?;
+    remove_existing_regular_file(dst, label)?;
+
+    let mut src_file = std::fs::File::open(src)
+        .map_err(|e| format!("打开源文件 {label} ({}) 失败: {e}", src.display()))?;
+    let mut dst_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .map_err(|e| format!("创建目标文件 {label} ({}) 失败: {e}", dst.display()))?;
+
+    if let Err(e) = std::io::copy(&mut src_file, &mut dst_file) {
+        drop(dst_file);
+        let _ = std::fs::remove_file(dst);
+        return Err(format!("复制 {label} 到 {} 失败: {e}", dst.display()));
+    }
+    drop(dst_file);
+
+    if let Err(e) = lock_path_owner_and_dacl(dst, dacl_sddl) {
+        let _ = std::fs::remove_file(dst);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Unlinks any pre-existing file at `dst`, creates a brand-new file with `CREATE_NEW`
+/// (`create_new(true)`), writes `bytes`, and atomically locks Owner + DACL via handle.
+fn write_fresh_locked_file(
+    dst: &Path,
+    bytes: &[u8],
+    label: &str,
+    dacl_sddl: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+
+    remove_existing_regular_file(dst, label)?;
+    let mut dst_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .map_err(|e| format!("创建 {label} ({}) 失败: {e}", dst.display()))?;
+
+    if let Err(e) = dst_file.write_all(bytes) {
+        drop(dst_file);
+        let _ = std::fs::remove_file(dst);
+        return Err(format!("写入 {label} ({}) 失败: {e}", dst.display()));
+    }
+    drop(dst_file);
+
+    if let Err(e) = lock_path_owner_and_dacl(dst, dacl_sddl) {
+        let _ = std::fs::remove_file(dst);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn create_hardened_named_pipe() -> Result<OwnedHandle, String> {
@@ -851,7 +958,11 @@ fn verify_pipe_caller_process(
     Ok(())
 }
 
-fn read_pipe_line_overlapped(pipe: HANDLE, max_bytes: usize) -> Result<String, String> {
+fn read_pipe_line_overlapped(
+    pipe: HANDLE,
+    stop_event: HANDLE,
+    max_bytes: usize,
+) -> Result<String, String> {
     let io_event = OwnedHandle::new(unsafe { CreateEventW(null(), 1, 0, null()) })
         .ok_or_else(|| "CreateEventW(read) failed".to_string())?;
     let mut acc = Vec::with_capacity(4096);
@@ -883,7 +994,9 @@ fn read_pipe_line_overlapped(pipe: HANDLE, max_bytes: usize) -> Result<String, S
         } else {
             let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
             if err == ERROR_IO_PENDING {
-                let wait = unsafe { WaitForSingleObject(io_event.raw(), PIPE_IO_TIMEOUT_MS) };
+                let handles = [io_event.raw(), stop_event];
+                let wait =
+                    unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, PIPE_IO_TIMEOUT_MS) };
                 if wait != WAIT_OBJECT_0 {
                     // Unconditionally drain the canceled IRP before `ov`, `chunk`, or `io_event` drop.
                     unsafe {
@@ -891,7 +1004,7 @@ fn read_pipe_line_overlapped(pipe: HANDLE, max_bytes: usize) -> Result<String, S
                         let mut dummy = 0u32;
                         GetOverlappedResult(pipe, &ov, &mut dummy, 1);
                     }
-                    break Err("IPC read timeout".into());
+                    break Err("IPC read canceled or timed out".into());
                 }
                 if unsafe { GetOverlappedResult(pipe, &ov, &mut bytes_read, 0) } == 0 {
                     break Err("IPC read failed".into());
@@ -922,7 +1035,7 @@ fn read_pipe_line_overlapped(pipe: HANDLE, max_bytes: usize) -> Result<String, S
     String::from_utf8(acc).map_err(|_| "IPC request is not valid UTF-8".into())
 }
 
-fn write_pipe_line_overlapped(pipe: HANDLE, line: &str) {
+fn write_pipe_line_overlapped(pipe: HANDLE, stop_event: HANDLE, line: &str) {
     let Some(io_event) = OwnedHandle::new(unsafe { CreateEventW(null(), 1, 0, null()) }) else {
         return;
     };
@@ -951,7 +1064,9 @@ fn write_pipe_line_overlapped(pipe: HANDLE, line: &str) {
         } else {
             let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
             if err == ERROR_IO_PENDING {
-                let wait = unsafe { WaitForSingleObject(io_event.raw(), PIPE_IO_TIMEOUT_MS) };
+                let handles = [io_event.raw(), stop_event];
+                let wait =
+                    unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, PIPE_IO_TIMEOUT_MS) };
                 if wait != WAIT_OBJECT_0 {
                     // Unconditionally drain the canceled IRP before `ov`, `payload`, or `io_event` drop.
                     unsafe {
@@ -975,14 +1090,15 @@ fn write_pipe_line_overlapped(pipe: HANDLE, line: &str) {
     }
 }
 
-fn send_pipe_response(pipe: HANDLE, resp: &ServiceResponse) {
+fn send_pipe_response(pipe: HANDLE, stop_event: HANDLE, resp: &ServiceResponse) {
     if let Ok(encoded) = serde_json::to_string(resp) {
-        write_pipe_line_overlapped(pipe, &encoded);
+        write_pipe_line_overlapped(pipe, stop_event, &encoded);
     }
 }
 
 fn handle_pipe_client(
     pipe: HANDLE,
+    stop_event: HANDLE,
     service_exe: &Path,
     runtime_dir: &Path,
     runtime: &Arc<Mutex<ServiceRuntimeState>>,
@@ -993,8 +1109,8 @@ fn handle_pipe_client(
         return;
     }
 
-    // Bounded overlapped read with 10s timeout (blocks OOM & hung-client DoS)
-    let line = match read_pipe_line_overlapped(pipe, MAX_CONFIG_BYTES + 65536) {
+    // Bounded overlapped read with 10s timeout + instant SCM stop wake (blocks OOM & hung-client DoS)
+    let line = match read_pipe_line_overlapped(pipe, stop_event, MAX_CONFIG_BYTES + 65536) {
         Ok(l) if !l.trim().is_empty() => l,
         _ => return,
     };
@@ -1004,6 +1120,7 @@ fn handle_pipe_client(
         Err(e) => {
             send_pipe_response(
                 pipe,
+                stop_event,
                 &ServiceResponse::Error {
                     message: format!("invalid IPC request: {e}"),
                 },
@@ -1088,7 +1205,7 @@ fn handle_pipe_client(
         },
     };
 
-    send_pipe_response(pipe, &resp);
+    send_pipe_response(pipe, stop_event, &resp);
 }
 
 fn start_hardened_singbox_tun(
@@ -1119,10 +1236,13 @@ fn start_hardened_singbox_tun(
     };
 
     let cfg_path = runtime_dir.join("active-tun.json");
-    reject_if_reparse_or_hardlink(&cfg_path)?;
     let pretty = serde_json::to_string_pretty(&validated).map_err(|e| e.to_string())?;
-    std::fs::write(&cfg_path, pretty.as_bytes())
-        .map_err(|e| format!("failed to write active-tun.json: {e}"))?;
+    write_fresh_locked_file(
+        &cfg_path,
+        pretty.as_bytes(),
+        "active-tun.json",
+        SYSTEM_ADMIN_FILE_SDDL,
+    )?;
 
     let mut child = Command::new(singbox_path)
         .args(["run", "-c"])
@@ -1273,7 +1393,11 @@ fn enable_security_privileges() {
     let Some(token) = OwnedHandle::new(raw_token) else {
         return;
     };
-    for priv_name in ["SeRestorePrivilege", "SeTakeOwnershipPrivilege"] {
+    for priv_name in [
+        "SeRestorePrivilege",
+        "SeBackupPrivilege",
+        "SeTakeOwnershipPrivilege",
+    ] {
         let priv_wide = to_wide_null(priv_name);
         let mut luid: LUID = unsafe { std::mem::zeroed() };
         if unsafe { LookupPrivilegeValueW(null(), priv_wide.as_ptr(), &mut luid) } == 0 {
@@ -1299,8 +1423,10 @@ fn enable_security_privileges() {
     }
 }
 
-/// Atomically sets `Owner = S-1-5-18 (LocalSystem)` and replaces the entire DACL with a protected
-/// SDDL DACL using `SetNamedSecurityInfoW`, strictly checking for `ERROR_SUCCESS`.
+/// Opens `path` without following symlinks/junctions (`FILE_FLAG_OPEN_REPARSE_POINT`),
+/// atomically verifies on the open handle that it is neither a reparse point nor a hardlinked
+/// file (`nNumberOfLinks > 1`), and applies `Owner = S-1-5-18 (LocalSystem)` + protected DACL
+/// directly via handle-based `SetSecurityInfo` (eliminating `SetNamedSecurityInfoW` TOCTOU).
 fn lock_path_owner_and_dacl(path: &Path, dacl_sddl: &str) -> Result<(), String> {
     enable_security_privileges();
 
@@ -1350,10 +1476,86 @@ fn lock_path_owner_and_dacl(path: &Path, dacl_sddl: &str) -> Result<(), String> 
         ));
     }
 
-    let mut path_wide = to_wide_null(&path.to_string_lossy());
+    let path_wide = to_wide_null(&path.to_string_lossy());
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+
+    let open_checked = |access: u32| -> Result<OwnedHandle, String> {
+        let handle = OwnedHandle::new(unsafe {
+            CreateFileW(
+                path_wide.as_ptr(),
+                access,
+                share,
+                null(),
+                OPEN_EXISTING,
+                flags,
+                null_mut(),
+            )
+        })
+        .ok_or_else(|| {
+            format!(
+                "CreateFileW failed while locking '{}': {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            )
+        })?;
+
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle.raw(), &mut info) } == 0 {
+            return Err(format!(
+                "GetFileInformationByHandle failed while locking '{}': {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(format!(
+                "refusing symlink/junction during ACL lock at '{}'",
+                path.display()
+            ));
+        }
+        let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if !is_dir && info.nNumberOfLinks > 1 {
+            return Err(format!(
+                "refusing hardlinked file during ACL lock at '{}' (nNumberOfLinks={})",
+                path.display(),
+                info.nNumberOfLinks
+            ));
+        }
+        Ok(handle)
+    };
+
+    // Prefer single-handle atomic Owner + DACL replacement; if a hostile pre-created DACL denies
+    // WRITE_DAC prior to ownership takeover, take ownership via handle first then set protected DACL.
+    let handle = match open_checked(READ_CONTROL | WRITE_DAC | WRITE_OWNER) {
+        Ok(h) => h,
+        Err(_) => {
+            let owner_handle = open_checked(WRITE_OWNER)?;
+            let take_status = unsafe {
+                SetSecurityInfo(
+                    owner_handle.raw(),
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    owner_sid,
+                    null_mut(),
+                    null(),
+                    null(),
+                )
+            };
+            if take_status != ERROR_SUCCESS {
+                return Err(format!(
+                    "SetSecurityInfo(OWNER) failed on '{}' (win32_error={take_status})",
+                    path.display()
+                ));
+            }
+            drop(owner_handle);
+            open_checked(READ_CONTROL | WRITE_DAC | WRITE_OWNER)?
+        }
+    };
+
     let status = unsafe {
-        SetNamedSecurityInfoW(
-            path_wide.as_mut_ptr(),
+        SetSecurityInfo(
+            handle.raw(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION
                 | DACL_SECURITY_INFORMATION
@@ -1366,7 +1568,7 @@ fn lock_path_owner_and_dacl(path: &Path, dacl_sddl: &str) -> Result<(), String> 
     };
     if status != ERROR_SUCCESS {
         return Err(format!(
-            "SetNamedSecurityInfoW failed on '{}' (win32_error={status})",
+            "SetSecurityInfo failed on '{}' (win32_error={status})",
             path.display()
         ));
     }
@@ -1378,6 +1580,23 @@ fn program_data_maxq_root() -> PathBuf {
     PathBuf::from(base).join("MaxQ")
 }
 
+fn create_dir_if_missing(dir: &Path, label: &str) -> Result<(), String> {
+    reject_if_reparse_or_hardlink(dir)?;
+    match std::fs::create_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            reject_if_reparse_or_hardlink(dir)?;
+            let meta = std::fs::symlink_metadata(dir)
+                .map_err(|err| format!("检查 {label} 目录失败: {err}"))?;
+            if !meta.is_dir() {
+                return Err(format!("路径 {} 不是目录", dir.display()));
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("创建 {label} 目录失败: {e}")),
+    }
+}
+
 /// Writes non-secret install/service diagnostics to `%ProgramData%\MaxQ\diagnostics\last-status.txt`
 /// (Owner=SYSTEM, writable ONLY by SYSTEM + Administrators, read-only for Users so the non-elevated
 /// GUI can display exact error reasons instead of failing silently).
@@ -1386,29 +1605,24 @@ fn write_diagnostic_status(message: &str) {
     let diag_dir = root.join(DIAGNOSTIC_STATUS_SUBDIR);
     let diag_file = diag_dir.join(DIAGNOSTIC_STATUS_FILE);
 
-    if reject_if_reparse_or_hardlink(&root).is_err()
-        || reject_if_reparse_or_hardlink(&diag_dir).is_err()
-        || reject_if_reparse_or_hardlink(&diag_file).is_err()
+    // Lock `%ProgramData%\MaxQ` root via handle FIRST before creating or locking `diagnostics`.
+    if create_dir_if_missing(&root, "MaxQ").is_err()
+        || lock_path_owner_and_dacl(&root, SYSTEM_ADMIN_DIR_SDDL).is_err()
     {
         return;
     }
-    if std::fs::create_dir_all(&diag_dir).is_err() {
+    if create_dir_if_missing(&diag_dir, DIAGNOSTIC_STATUS_SUBDIR).is_err()
+        || lock_path_owner_and_dacl(&diag_dir, DIAGNOSTICS_DIR_SDDL).is_err()
+    {
         return;
     }
 
-    // Lock `%ProgramData%\MaxQ` root FIRST, then apply read-only-for-Users DACL to `diagnostics`.
-    if lock_path_owner_and_dacl(&root, SYSTEM_ADMIN_DIR_SDDL).is_err() {
-        return;
-    }
-    if lock_path_owner_and_dacl(&diag_dir, DIAGNOSTICS_DIR_SDDL).is_err() {
-        return;
-    }
-
-    if reject_if_reparse_or_hardlink(&diag_file).is_ok() {
-        if std::fs::write(&diag_file, message.as_bytes()).is_ok() {
-            let _ = lock_path_owner_and_dacl(&diag_file, DIAGNOSTICS_FILE_SDDL);
-        }
-    }
+    let _ = write_fresh_locked_file(
+        &diag_file,
+        message.as_bytes(),
+        DIAGNOSTIC_STATUS_FILE,
+        DIAGNOSTICS_FILE_SDDL,
+    );
 }
 
 /// Ensures `C:\ProgramData\MaxQ\<subdir>` exists without symlinks/junctions/hardlinks and is
@@ -1417,27 +1631,29 @@ fn ensure_system_only_dir(subdir: &str) -> Result<PathBuf, String> {
     let root = program_data_maxq_root();
     let dir = root.join(subdir);
 
-    // Reject NTFS junctions/symlinks/hardlinks before creating or writing as SYSTEM (C-3)
-    reject_if_reparse_or_hardlink(&root)?;
-    reject_if_reparse_or_hardlink(&dir)?;
-
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {subdir} 目录失败: {e}"))?;
-
-    // Atomically enforce Owner=LocalSystem + protected DACL on root first, then subdir
+    // Create and handle-lock `%ProgramData%\MaxQ` root FIRST so unprivileged users can no longer
+    // swap or plant child junctions before we create or touch `subdir` (zero-TOCTOU).
+    create_dir_if_missing(&root, "MaxQ")?;
     lock_path_owner_and_dacl(&root, SYSTEM_ADMIN_DIR_SDDL)?;
+
+    create_dir_if_missing(&dir, subdir)?;
     lock_path_owner_and_dacl(&dir, SYSTEM_ADMIN_DIR_SDDL)?;
 
-    // Reject reparse points / hardlinks and replace owner+DACL on any pre-existing entries inside `dir`
+    // Reject reparse points, hardlinks, and unexpected subdirectories inside `dir`, and
+    // handle-lock any pre-existing regular files.
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
             let p = entry.path();
             reject_if_reparse_or_hardlink(&p)?;
-            let sddl = if p.is_dir() {
-                SYSTEM_ADMIN_DIR_SDDL
-            } else {
-                SYSTEM_ADMIN_FILE_SDDL
-            };
-            lock_path_owner_and_dacl(&p, sddl)?;
+            let meta = std::fs::symlink_metadata(&p)
+                .map_err(|e| format!("检查 '{}' 元数据失败: {e}", p.display()))?;
+            if meta.is_dir() {
+                return Err(format!(
+                    "拒绝 {subdir} 目录中的未预期子目录 '{}'",
+                    p.display()
+                ));
+            }
+            lock_path_owner_and_dacl(&p, SYSTEM_ADMIN_FILE_SDDL)?;
         }
     }
 

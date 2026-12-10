@@ -687,8 +687,9 @@ mod platform {
             .map_err(|e| RuntimeError::SystemProxy(e.to_string()))?;
         let mut proxy_enable: u32 = key.get_value("ProxyEnable").unwrap_or(0);
         let proxy_server: Option<String> = key
-            .get_value("ProxyServer")
+            .get_value::<String, _>("ProxyServer")
             .ok()
+            .filter(|s| !s.trim().is_empty())
             .or_else(|| query_wininet_proxy_server(None));
         let proxy_override: Option<String> = key.get_value("ProxyOverride").ok();
 
@@ -795,13 +796,23 @@ mod platform {
             if enabled != 0 && is_loopback_proxy_server(server.as_deref()) {
                 let _ = key.set_value("ProxyEnable", &0u32);
                 let _ = key.delete_value("ProxyServer");
+                let _ = key.delete_value("ProxyOverride");
 
                 // Also clear PROXY_TYPE_PROXY (0x02) bit in `Connections\DefaultConnectionSettings`
-                // while keeping PROXY_TYPE_DIRECT (0x01) + any PAC/WPAD flags intact.
+                // while keeping PROXY_TYPE_DIRECT (0x01) + any PAC/WPAD flags intact, and increment
+                // the little-endian monotonic counter at bytes 4..8 so WinINet caches reload it.
                 let conn_path = format!(r"{sid}\{INTERNET_CONNECTIONS_PATH}");
                 if let Ok(conn_key) = hku.open_subkey_with_flags(&conn_path, KEY_READ | KEY_WRITE) {
                     if let Ok(mut raw) = conn_key.get_raw_value("DefaultConnectionSettings") {
                         if raw.bytes.len() >= 12 {
+                            let counter = u32::from_le_bytes([
+                                raw.bytes[4],
+                                raw.bytes[5],
+                                raw.bytes[6],
+                                raw.bytes[7],
+                            ])
+                            .wrapping_add(1);
+                            raw.bytes[4..8].copy_from_slice(&counter.to_le_bytes());
                             raw.bytes[8] = (raw.bytes[8] & !0x02) | 0x01;
                             let _ = conn_key.set_raw_value(
                                 "DefaultConnectionSettings",

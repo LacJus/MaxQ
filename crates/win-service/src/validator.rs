@@ -29,6 +29,18 @@ const ALLOWED_OUTBOUND_TYPES: &[&str] = &[
     "shadowsocks",
 ];
 
+const ALLOWED_DNS_SERVER_TYPES: &[&str] = &[
+    "udp",
+    "tcp",
+    "tls",
+    "https",
+    "quic",
+    "h3",
+    "local",
+    "hosts",
+    "fakeip",
+];
+
 const FORBIDDEN_KEY_SUBSTRINGS: &[&str] = &[
     "path",
     "directory",
@@ -307,7 +319,7 @@ pub fn validate_service_config(config_json: &str) -> Result<Value, String> {
         .ok_or_else(|| "root config must be a JSON object".to_string())?;
 
     // 1. Recursive lowercase & forbidden-key walk (blocks Go encoding/json EqualFold bypasses! C-1 & C-2)
-    audit_json_keys_recursively(&root, false, false)?;
+    audit_json_keys_recursively(&root, false)?;
 
     // 2. Strict top-level key allowlist (blocks `endpoints`, `services`, `certificate`, etc.)
     for key in root_obj.keys() {
@@ -375,7 +387,7 @@ pub fn validate_service_config(config_json: &str) -> Result<Value, String> {
         }
     }
 
-    // 4. Validate outbounds strictly against allowed protocol types, plugin allowlist, and inline cert/key bans
+    // 4. Validate outbounds strictly against allowed protocol types and plugin allowlist
     let outbounds = root_obj
         .get("outbounds")
         .and_then(|v| v.as_array())
@@ -400,13 +412,59 @@ pub fn validate_service_config(config_json: &str) -> Result<Value, String> {
                 }
             }
         }
-        audit_outbound_inline_secrets(ob, false)?;
     }
 
-    // 5. Forbid external route.rule_set inside SYSTEM service
+    // 4b. Reject inline `certificate` / `key` anywhere in the config (outbounds, dns.servers[].tls, etc.)
+    audit_inline_secrets(&root)?;
+
+    // 4c. Validate optional DNS section (strict server type allowlist; no external rule_set)
+    if let Some(dns) = root_obj.get("dns") {
+        let dns_obj = dns
+            .as_object()
+            .ok_or_else(|| "dns must be an object".to_string())?;
+        if let Some(servers_val) = dns_obj.get("servers") {
+            let servers = servers_val
+                .as_array()
+                .ok_or_else(|| "dns.servers must be an array".to_string())?;
+            for (idx, srv) in servers.iter().enumerate() {
+                let srv_type = srv
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("dns.servers[{idx}] missing type"))?;
+                if !ALLOWED_DNS_SERVER_TYPES.contains(&srv_type) {
+                    return Err(format!(
+                        "dns server type '{srv_type}' is not allowed in TUN service"
+                    ));
+                }
+            }
+        }
+        if let Some(rules_val) = dns_obj.get("rules") {
+            let rules = rules_val
+                .as_array()
+                .ok_or_else(|| "dns.rules must be an array".to_string())?;
+            for (idx, rule) in rules.iter().enumerate() {
+                if rule.get("rule_set").is_some() {
+                    return Err(format!(
+                        "dns.rules[{idx}].rule_set is forbidden in TUN service"
+                    ));
+                }
+            }
+        }
+    }
+
+    // 5. Forbid external route.rule_set (and rule_set references inside route.rules) inside SYSTEM service
     if let Some(route) = root_obj.get("route") {
         if route.get("rule_set").is_some() {
             return Err("route.rule_set is forbidden in TUN service".into());
+        }
+        if let Some(rules) = route.get("rules").and_then(|v| v.as_array()) {
+            for (idx, rule) in rules.iter().enumerate() {
+                if rule.get("rule_set").is_some() {
+                    return Err(format!(
+                        "route.rules[{idx}].rule_set is forbidden in TUN service"
+                    ));
+                }
+            }
         }
     }
 
@@ -477,27 +535,66 @@ pub fn validate_service_config(config_json: &str) -> Result<Value, String> {
     Ok(root)
 }
 
-/// Rejects inline `"certificate"` and `"key"` keys inside `outbounds` while continuing to allow
-/// `"certificate_public_key_sha256"` and Reality `"public_key"`.
-fn audit_outbound_inline_secrets(val: &Value, inside_freeform_map: bool) -> Result<(), String> {
+/// Rejects inline `"certificate"` and `"key"` keys anywhere in the config (outbounds, dns.servers, etc.)
+/// while continuing to allow `"certificate_public_key_sha256"` and Reality `"public_key"`.
+fn audit_inline_secrets(val: &Value) -> Result<(), String> {
     match val {
         Value::Object(map) => {
             for (k, v) in map {
-                if !inside_freeform_map && (k == "certificate" || k == "key") {
+                if k == "certificate" || k == "key" {
                     return Err(format!(
-                        "inline '{k}' key is forbidden inside outbounds in TUN service"
+                        "inline '{k}' key is forbidden in TUN service"
                     ));
                 }
-                let child_freeform = inside_freeform_map || k == "headers";
-                audit_outbound_inline_secrets(v, child_freeform)?;
+                if k == "headers" || k == "predefined" {
+                    // Validated as flat string-or-string-array maps by `audit_json_keys_recursively`
+                    continue;
+                }
+                audit_inline_secrets(v)?;
             }
         }
         Value::Array(arr) => {
             for item in arr {
-                audit_outbound_inline_secrets(item, inside_freeform_map)?;
+                audit_inline_secrets(item)?;
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Ensures user-keyed freeform maps (`headers`, `predefined`) contain ONLY flat string or
+/// array-of-string values without control characters, blocking nested-object smuggling.
+fn validate_freeform_string_map(map_key: &str, val: &Value) -> Result<(), String> {
+    let map = val
+        .as_object()
+        .ok_or_else(|| format!("'{map_key}' must be a JSON object"))?;
+    for (entry_k, entry_v) in map {
+        if entry_k.is_empty() || entry_k.chars().any(|c| c.is_control()) {
+            return Err(format!("invalid control character in '{map_key}' key"));
+        }
+        match entry_v {
+            Value::String(s) => {
+                if s.chars().any(|c| c.is_control()) {
+                    return Err(format!("invalid control character in '{map_key}' value"));
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    let s = item.as_str().ok_or_else(|| {
+                        format!("'{map_key}' array entries must be strings")
+                    })?;
+                    if s.chars().any(|c| c.is_control()) {
+                        return Err(format!("invalid control character in '{map_key}' value"));
+                    }
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "nested objects/non-string values are forbidden inside '{map_key}'"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -535,52 +632,51 @@ fn validate_tun_address_field(field: &str, val: &Value) -> Result<(), String> {
 /// Recursively audits every JSON object key in the configuration:
 /// - Rejects any non-lowercase ASCII schema key (defeating Go `encoding/json` case-insensitive bypasses)
 /// - Rejects any key matching dangerous file/exec/debug patterns
-/// Exempts user value maps (`predefined` host map and HTTP `headers` map).
-fn audit_json_keys_recursively(
-    val: &Value,
-    inside_freeform_map: bool,
-    inside_transport: bool,
-) -> Result<(), String> {
+/// - Strictly validates user value maps (`predefined` host map and HTTP `headers` map) as flat string maps.
+fn audit_json_keys_recursively(val: &Value, inside_transport: bool) -> Result<(), String> {
     match val {
         Value::Object(map) => {
-            let is_https_doh_obj =
-                map.get("type").and_then(|t| t.as_str()) == Some("https") && map.get("server").is_some();
+            let is_https_doh_obj = matches!(
+                map.get("type").and_then(|t| t.as_str()),
+                Some("https" | "h3")
+            ) && map.get("server").is_some();
             for (k, v) in map {
-                if !inside_freeform_map {
-                    if k.chars().any(|c| c.is_ascii_uppercase()) {
-                        return Err(format!(
-                            "non-lowercase config key '{k}' rejected (anti-EqualFold bypass)"
-                        ));
-                    }
-                    // Allow HTTP URL path strictly inside `transport` (e.g. WebSocket `/ws`) or
-                    // an `https` DoH DNS server object (e.g. `/dns-query`), never filesystem paths
-                    let is_safe_http_url_path = (inside_transport || is_https_doh_obj)
-                        && k == "path"
-                        && v.as_str().is_some_and(|s| {
-                            s.starts_with('/')
-                                && !s.contains('\\')
-                                && !s.contains("..")
-                                && !s.chars().any(|c| c.is_whitespace() || c.is_control())
-                        });
-                    if !is_safe_http_url_path {
-                        let lower = k.to_ascii_lowercase();
-                        for bad in FORBIDDEN_KEY_SUBSTRINGS {
-                            if lower.contains(bad) {
-                                return Err(format!(
-                                    "forbidden config key '{k}' rejected by TUN service"
-                                ));
-                            }
+                if k.chars().any(|c| c.is_ascii_uppercase()) {
+                    return Err(format!(
+                        "non-lowercase config key '{k}' rejected (anti-EqualFold bypass)"
+                    ));
+                }
+                // Allow HTTP URL path strictly inside `transport` (e.g. WebSocket `/ws`) or
+                // an `https`/`h3` DoH DNS server object (e.g. `/dns-query`), never filesystem paths
+                let is_safe_http_url_path = (inside_transport || is_https_doh_obj)
+                    && k == "path"
+                    && v.as_str().is_some_and(|s| {
+                        s.starts_with('/')
+                            && !s.contains('\\')
+                            && !s.contains("..")
+                            && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+                    });
+                if !is_safe_http_url_path {
+                    let lower = k.to_ascii_lowercase();
+                    for bad in FORBIDDEN_KEY_SUBSTRINGS {
+                        if lower.contains(bad) {
+                            return Err(format!(
+                                "forbidden config key '{k}' rejected by TUN service"
+                            ));
                         }
                     }
                 }
-                let child_freeform = inside_freeform_map || k == "predefined" || k == "headers";
-                let child_transport = k == "transport";
-                audit_json_keys_recursively(v, child_freeform, child_transport)?;
+                if k == "predefined" || k == "headers" {
+                    validate_freeform_string_map(k, v)?;
+                } else {
+                    let child_transport = k == "transport";
+                    audit_json_keys_recursively(v, child_transport)?;
+                }
             }
         }
         Value::Array(arr) => {
             for item in arr {
-                audit_json_keys_recursively(item, inside_freeform_map, false)?;
+                audit_json_keys_recursively(item, false)?;
             }
         }
         _ => {}
@@ -821,6 +917,67 @@ mod tests {
         let mut evil_clash_port = valid_ws.clone();
         evil_clash_port["experimental"]["clash_api"]["external_controller"] = json!("127.0.0.1:443");
         assert!(validate_service_config(&evil_clash_port.to_string()).is_err());
+
+        // Disallowed DNS server types (`tailscale` / `dhcp` / `resolved`), dns/route rule_set, and inline DNS TLS cert rejected
+        let mut evil_dns_type = valid_ws.clone();
+        evil_dns_type["dns"] = json!({
+            "servers": [{ "type": "tailscale", "tag": "ts-dns" }]
+        });
+        assert!(validate_service_config(&evil_dns_type.to_string()).is_err());
+
+        let mut evil_dns_ruleset = valid_ws.clone();
+        evil_dns_ruleset["dns"] = json!({
+            "servers": [{ "type": "udp", "tag": "dns-direct", "server": "223.5.5.5" }],
+            "rules": [{ "rule_set": ["evil-rs"], "server": "dns-direct" }]
+        });
+        assert!(validate_service_config(&evil_dns_ruleset.to_string()).is_err());
+
+        let mut evil_dns_cert = valid_ws.clone();
+        evil_dns_cert["dns"] = json!({
+            "servers": [{
+                "type": "https",
+                "tag": "dns-remote",
+                "server": "1.1.1.1",
+                "tls": { "enabled": true, "certificate": "-----BEGIN CERTIFICATE-----" }
+            }]
+        });
+        assert!(validate_service_config(&evil_dns_cert.to_string()).is_err());
+
+        // Freeform maps (`headers` / `predefined`) MUST reject nested objects and control chars
+        let mut evil_headers_obj = valid_ws.clone();
+        evil_headers_obj["outbounds"][0]["transport"]["headers"]["Nested"] =
+            json!({ "Output": "C:\\Windows\\evil.dll" });
+        assert!(validate_service_config(&evil_headers_obj.to_string()).is_err());
+
+        let mut evil_headers_crlf = valid_ws.clone();
+        evil_headers_crlf["outbounds"][0]["transport"]["headers"]["Host"] =
+            json!("cdn.example.com\r\nX-Injected: 1");
+        assert!(validate_service_config(&evil_headers_crlf.to_string()).is_err());
+
+        let mut evil_predefined_obj = valid_ws.clone();
+        evil_predefined_obj["dns"] = json!({
+            "servers": [{
+                "type": "hosts",
+                "tag": "dns-hosts",
+                "predefined": { "bad.local": { "path": "C:\\evil" } }
+            }]
+        });
+        assert!(validate_service_config(&evil_predefined_obj.to_string()).is_err());
+
+        // Valid DNS section with https + udp + hosts predefined + h3 path MUST pass
+        let mut valid_with_dns = valid_ws.clone();
+        valid_with_dns["dns"] = json!({
+            "servers": [
+                { "type": "https", "tag": "dns-remote", "server": "1.1.1.1", "path": "/dns-query", "detour": "proxy" },
+                { "type": "udp", "tag": "dns-direct", "server": "223.5.5.5" },
+                { "type": "hosts", "tag": "dns-hosts", "predefined": { "nas.lan": "192.168.1.10" } }
+            ],
+            "rules": [
+                { "domain_suffix": ["cn"], "server": "dns-direct" }
+            ],
+            "final": "dns-remote"
+        });
+        assert!(validate_service_config(&valid_with_dns.to_string()).is_ok());
     }
 
     #[test]

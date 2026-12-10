@@ -75,6 +75,12 @@ fn extract_host_port(url: &Url, scheme: &str, default_port: u16) -> Result<(Stri
         .trim_matches(|c| c == '[' || c == ']')
         .to_string();
     let port = url.port().unwrap_or(default_port);
+    if port == 0 {
+        return Err(ParseError::MalformedLink {
+            scheme: scheme.to_string(),
+            reason: "port cannot be 0".to_string(),
+        });
+    }
     Ok((host, port))
 }
 
@@ -438,8 +444,9 @@ fn parse_tuic(raw: &str) -> Result<NodeConfig, ParseError> {
 
 fn parse_vmess(raw: &str) -> Result<NodeConfig, ParseError> {
     let body = raw
-        .strip_prefix("vmess://")
-        .or_else(|| raw.strip_prefix("VMESS://"))
+        .split_once("://")
+        .filter(|(s, _)| s.eq_ignore_ascii_case("vmess"))
+        .map(|(_, b)| b)
         .ok_or_else(|| ParseError::MalformedLink {
             scheme: "vmess".into(),
             reason: "invalid prefix".into(),
@@ -477,9 +484,30 @@ fn parse_vmess(raw: &str) -> Result<NodeConfig, ParseError> {
         })?
         .to_string();
     let port = match json_val.get("port") {
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(443) as u16,
-        Some(Value::String(s)) => s.trim().parse::<u16>().unwrap_or(443),
-        _ => 443,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|&p| p > 0)
+            .ok_or_else(|| ParseError::MalformedLink {
+                scheme: "vmess".into(),
+                reason: "invalid port".into(),
+            })?,
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| ParseError::MalformedLink {
+                scheme: "vmess".into(),
+                reason: "invalid port".into(),
+            })?,
+        None => 443,
+        _ => {
+            return Err(ParseError::MalformedLink {
+                scheme: "vmess".into(),
+                reason: "invalid port".into(),
+            })
+        }
     };
     let uuid = json_val
         .get("id")
@@ -490,7 +518,10 @@ fn parse_vmess(raw: &str) -> Result<NodeConfig, ParseError> {
         })?
         .to_string();
     let alter_id = match json_val.get("aid") {
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as u16,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .unwrap_or(0),
         Some(Value::String(s)) => s.trim().parse::<u16>().unwrap_or(0),
         _ => 0,
     };
@@ -575,10 +606,14 @@ fn parse_shadowrocket_vmess(decoded_creds: &str, query_and_frag: &str) -> Result
         scheme: "vmess".into(),
         reason: "invalid host:port".into(),
     })?;
-    let port = port_str.parse::<u16>().map_err(|_| ParseError::MalformedLink {
-        scheme: "vmess".into(),
-        reason: "invalid port".into(),
-    })?;
+    let port = port_str
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| ParseError::MalformedLink {
+            scheme: "vmess".into(),
+            reason: "invalid port".into(),
+        })?;
 
     let dummy_url = Url::parse(&format!("http://dummy.local/?{query_and_frag}")).map_err(|e| {
         ParseError::MalformedLink {
@@ -611,8 +646,9 @@ fn parse_shadowrocket_vmess(decoded_creds: &str, query_and_frag: &str) -> Result
 
 fn parse_shadowsocks(raw: &str) -> Result<NodeConfig, ParseError> {
     let body = raw
-        .strip_prefix("ss://")
-        .or_else(|| raw.strip_prefix("SS://"))
+        .split_once("://")
+        .filter(|(s, _)| s.eq_ignore_ascii_case("ss"))
+        .map(|(_, b)| b)
         .ok_or_else(|| ParseError::MalformedLink {
             scheme: "ss".into(),
             reason: "invalid prefix".into(),
@@ -652,10 +688,14 @@ fn parse_shadowsocks(raw: &str) -> Result<NodeConfig, ParseError> {
                 scheme: "ss".into(),
                 reason: "invalid host:port".into(),
             })?;
-        let port = port_str.parse::<u16>().map_err(|_| ParseError::MalformedLink {
-            scheme: "ss".into(),
-            reason: "invalid port".into(),
-        })?;
+        let port = port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| ParseError::MalformedLink {
+                scheme: "ss".into(),
+                reason: "invalid port".into(),
+            })?;
         (method, password, host, port)
     } else {
         // Legacy full base64: ss://base64(method:password@host:port)
@@ -683,10 +723,14 @@ fn parse_shadowsocks(raw: &str) -> Result<NodeConfig, ParseError> {
                 scheme: "ss".into(),
                 reason: "invalid host:port".into(),
             })?;
-        let port = port_str.parse::<u16>().map_err(|_| ParseError::MalformedLink {
-            scheme: "ss".into(),
-            reason: "invalid port".into(),
-        })?;
+        let port = port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| ParseError::MalformedLink {
+                scheme: "ss".into(),
+                reason: "invalid port".into(),
+            })?;
         (m.to_string(), p.to_string(), host, port)
     };
 

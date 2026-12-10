@@ -508,3 +508,49 @@ Hy2-SR = hysteria2, hy2.example.com, 443, password=pw, mport=20000-21000, hop-in
             if path == "/sbhu" && host.as_deref() == Some("hu.example.com")
     ));
 }
+
+#[test]
+fn enforces_parser_boundary_and_dos_guards() {
+    // 1. Port 0 rejected across share links, Shadowrocket .conf, Clash YAML, and sing-box JSON
+    assert!(parse_input("trojan://pw@edge.example.com:0#ZeroPort").is_err());
+    assert!(parse_input("vless://11111111-1111-4111-8111-111111111111@edge.example.com:0").is_err());
+    assert!(parse_input("ss://YWVzLTI1Ni1nY206cHc=@edge.example.com:0#ZeroSS").is_err());
+
+    let bad_sr = "[Proxy]\nZero = trojan, edge.example.com, 0, password=pw\n[Rule]\nDOMAIN,,DIRECT\nFINAL,PROXY\n";
+    let parsed_sr = parse_input(bad_sr).expect("sr conf parses with warnings");
+    assert!(parsed_sr.nodes.is_empty());
+    assert_eq!(parsed_sr.rules.len(), 1); // empty DOMAIN,,DIRECT dropped
+
+    let bad_clash = "proxies:\n  - name: Zero\n    type: trojan\n    server: edge.example.com\n    port: 0\n    password: pw\n";
+    assert!(parse_input(bad_clash).is_err());
+
+    let bad_sb = r#"{"services":[{"type":"resolved"}],"certificate":{"store":"system"},"dns":{"servers":[]},"outbounds":[{"type":"trojan","tag":"Zero","server":"edge.example.com","server_port":0,"password":"pw"}]}"#;
+    let parsed_sb = parse_input(bad_sb).expect("records dangerous overrides");
+    assert!(parsed_sb.nodes.is_empty());
+    assert_eq!(parsed_sb.dangerous_overrides.len(), 3);
+
+    // 2. Mixed-case scheme (`Vmess://`, `Ss://`) & string port in Clash YAML work cleanly
+    let mixed_ss = "Ss://YWVzLTI1Ni1nY206cHc=@edge.example.com:8388#MixedSS";
+    let parsed_ss = parse_input(mixed_ss).expect("mixed-case ss parses");
+    assert_eq!(parsed_ss.nodes.len(), 1);
+    assert_eq!(parsed_ss.nodes[0].server_port, 8388);
+
+    let str_port_clash = "proxies:\n  - name: StrPort\n    type: trojan\n    server: edge.example.com\n    port: \"443\"\n    password: pw\n";
+    let parsed_str_clash = parse_input(str_port_clash).expect("string port clash parses");
+    assert_eq!(parsed_str_clash.nodes[0].server_port, 443);
+
+    // 3. Invalid Hysteria2 mport ranges dropped while valid ones preserved
+    let hy2 = "hy2://pw@hy2.example.com:443?mport=0-10,99999-1,30000-20000,abc-def,20000-20100#Hy2";
+    let parsed_hy2 = parse_input(hy2).expect("hy2 parses");
+    assert!(matches!(
+        &parsed_hy2.nodes[0].protocol,
+        ProtocolConfig::Hysteria2 { server_ports, .. } if server_ports == &vec!["20000:20100".to_string()]
+    ));
+
+    // 4. YAML alias bomb blocked before serde_yaml_ng deserialization
+    let mut yaml_bomb = String::from("a: &a [x, x, x, x]\nproxies:\n");
+    for _ in 0..300 {
+        yaml_bomb.push_str("  - *a\n");
+    }
+    assert!(parse_input(&yaml_bomb).is_err());
+}

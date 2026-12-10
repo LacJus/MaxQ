@@ -235,19 +235,23 @@ pub(crate) fn normalize_hex_sha256_pin(raw: &str) -> Option<String> {
 }
 
 /// Normalizes Hysteria2 `mport` / `ports` strings (e.g. `20000-30000,40000-50000`)
-/// into `sing-box` canonical `start:end` ranges (`["20000:30000", "40000:50000"]`).
+/// into `sing-box` canonical `start:end` ranges (`["20000:30000", "40000:50000"]`),
+/// dropping invalid or out-of-range (`0` / `>65535` / `start > end`) entries.
 pub(crate) fn normalize_port_ranges(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(|part| part.trim())
         .filter(|part| !part.is_empty())
-        .map(|part| {
-            if let Some((start, end)) = part.split_once('-') {
-                format!("{}:{}", start.trim(), end.trim())
-            } else if part.contains(':') {
-                part.to_string()
+        .filter_map(|part| {
+            let (s_raw, e_raw) = if let Some((s, e)) = part.split_once('-') {
+                (s.trim(), e.trim())
+            } else if let Some((s, e)) = part.split_once(':') {
+                (s.trim(), e.trim())
             } else {
-                format!("{part}:{part}")
-            }
+                (part, part)
+            };
+            let start = s_raw.parse::<u16>().ok().filter(|&p| p > 0)?;
+            let end = e_raw.parse::<u16>().ok().filter(|&p| p >= start)?;
+            Some(format!("{start}:{end}"))
         })
         .collect()
 }

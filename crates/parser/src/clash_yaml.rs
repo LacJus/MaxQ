@@ -8,9 +8,23 @@ use serde_yaml_ng::Value;
 
 use crate::{normalize_hex_sha256_pin, normalize_node, normalize_port_ranges, ParseError};
 
+const MAX_YAML_ALIASES: usize = 256;
+
 /// Safely extracts proxy nodes from a Clash / Mihomo YAML subscription while recording
 /// and ignoring any dangerous controller / inbound / external-ui overrides.
 pub fn parse_clash_yaml(input: &str) -> Result<RawImportBundle, ParseError> {
+    // Defense-in-depth against YAML Billion-Laughs alias expansion bombs
+    let alias_markers = input
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .map(|l| l.matches(" *").count() + l.matches("[*").count() + l.matches(",*").count())
+        .sum::<usize>();
+    if alias_markers > MAX_YAML_ALIASES {
+        return Err(ParseError::InvalidYaml(format!(
+            "excessive YAML alias references ({alias_markers} > {MAX_YAML_ALIASES})"
+        )));
+    }
+
     let doc: Value =
         serde_yaml_ng::from_str(input).map_err(|e| ParseError::InvalidYaml(e.to_string()))?;
     let mut bundle = RawImportBundle {
@@ -64,6 +78,12 @@ pub fn parse_clash_yaml(input: &str) -> Result<RawImportBundle, ParseError> {
                     reason: "External local filesystem CA path stripped".into(),
                 });
             }
+            if yaml_str(item, "ca-str").is_some() {
+                bundle.dangerous_overrides.push(DangerousOverrideCapture {
+                    key_path: format!("proxies[{idx}].ca-str"),
+                    reason: "External inline CA certificate stripped".into(),
+                });
+            }
             match parse_clash_proxy(item) {
                 Ok(node) => bundle.nodes.push(node),
                 Err(msg) => bundle
@@ -87,9 +107,11 @@ fn yaml_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn yaml_u16(v: &Value, key: &str) -> Option<u16> {
-    v.get(key)
-        .and_then(|val| val.as_u64())
-        .and_then(|n| u16::try_from(n).ok())
+    let raw = v.get(key)?;
+    if let Some(n) = raw.as_u64() {
+        return u16::try_from(n).ok();
+    }
+    raw.as_str()?.trim().parse::<u16>().ok()
 }
 
 fn yaml_bool(v: &Value, key: &str) -> bool {
@@ -139,7 +161,7 @@ fn parse_clash_transport(v: &Value) -> TransportConfig {
             let max_early_data = opts
                 .and_then(|o| o.get("max-early-data"))
                 .and_then(|x| x.as_u64())
-                .map(|n| n as u32);
+                .and_then(|n| u32::try_from(n).ok());
             let early_data_header_name = opts
                 .and_then(|o| yaml_str(o, "early-data-header-name"))
                 .map(str::to_string);
@@ -245,7 +267,9 @@ fn parse_clash_proxy(v: &Value) -> Result<NodeConfig, String> {
     let server = yaml_str(v, "server")
         .ok_or_else(|| "missing server".to_string())?
         .to_string();
-    let port = yaml_u16(v, "port").ok_or_else(|| "missing port".to_string())?;
+    let port = yaml_u16(v, "port")
+        .filter(|&p| p > 0)
+        .ok_or_else(|| "missing or invalid port".to_string())?;
 
     let (protocol, tls_default) = match ptype.as_str() {
         "trojan" => (
@@ -270,7 +294,7 @@ fn parse_clash_proxy(v: &Value) -> Result<NodeConfig, String> {
                 min_idle_session: v
                     .get("min-idle-session")
                     .and_then(|x| x.as_u64())
-                    .map(|n| n as u32),
+                    .and_then(|n| u32::try_from(n).ok()),
             },
             true,
         ),

@@ -277,8 +277,8 @@ async fn fetch_subscription_url(url: String) -> Result<String, String> {
             }
         }
 
-        // 3. Pin verified SocketAddr into reqwest client, bypass OS proxy (prevents proxy-mediated
-        //    SSRF bypass or broken-sysproxy deadlock), and disable auto-redirects (H-2)
+        // 3. Pin ALL verified public SocketAddrs into reqwest client, bypass OS proxy (prevents
+        //    proxy-mediated SSRF bypass or broken-sysproxy deadlock), and disable auto-redirects (H-2)
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .user_agent(concat!(
@@ -288,7 +288,7 @@ async fn fetch_subscription_url(url: String) -> Result<String, String> {
             ))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .resolve(&host, addrs[0])
+            .resolve_to_addrs(&host, &addrs)
             .build()
             .map_err(|e| e.to_string())?;
 
@@ -765,6 +765,8 @@ fn confirm_node_pin(
     node_id: String,
     trust_record: TrustRecord,
 ) -> Result<NodeConfig, String> {
+    maxq_cert_probe::validate_trust_record(&trust_record)
+        .map_err(|e| format!("无效的证书指纹记录，已拒绝保存：{e}"))?;
     let mut store = state.store.lock().map_err(|e| e.to_string())?;
     let mut node = store.get_node(&node_id).map_err(|e| e.to_string())?;
     if node.tls.reality.is_some() {

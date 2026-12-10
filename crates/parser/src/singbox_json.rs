@@ -6,7 +6,7 @@ use maxq_core_model::{
 };
 use serde_json::Value;
 
-use crate::{normalize_node, ParseError};
+use crate::{normalize_node, normalize_port_ranges, ParseError};
 
 /// Safely imports proxy outbounds from an external `sing-box` JSON file while blocking
 /// external `inbounds`, `experimental.clash_api`, `log.output`, and local filesystem path injections.
@@ -28,6 +28,24 @@ pub fn parse_singbox_json(input: &str) -> Result<RawImportBundle, ParseError> {
         bundle.dangerous_overrides.push(DangerousOverrideCapture {
             key_path: "endpoints".into(),
             reason: "External WireGuard/Tailscale endpoints are blocked".into(),
+        });
+    }
+    if root.get("services").is_some() {
+        bundle.dangerous_overrides.push(DangerousOverrideCapture {
+            key_path: "services".into(),
+            reason: "External sing-box services definitions are blocked".into(),
+        });
+    }
+    if root.get("certificate").is_some() {
+        bundle.dangerous_overrides.push(DangerousOverrideCapture {
+            key_path: "certificate".into(),
+            reason: "External top-level certificate store override is blocked".into(),
+        });
+    }
+    if root.get("dns").is_some() {
+        bundle.dangerous_overrides.push(DangerousOverrideCapture {
+            key_path: "dns".into(),
+            reason: "External DNS configuration override is blocked".into(),
         });
     }
     if let Some(exp) = root.get("experimental") {
@@ -195,7 +213,7 @@ fn parse_singbox_transport(v: &Value) -> TransportConfig {
             let max_early_data = t
                 .get("max_early_data")
                 .and_then(|x| x.as_u64())
-                .map(|n| n as u32);
+                .and_then(|n| u32::try_from(n).ok());
             let early_data_header_name = jstr(t, "early_data_header_name").map(str::to_string);
             TransportConfig::Ws {
                 path,
@@ -244,7 +262,8 @@ fn parse_outbound(v: &Value) -> Result<NodeConfig, String> {
         .get("server_port")
         .and_then(|x| x.as_u64())
         .and_then(|n| u16::try_from(n).ok())
-        .ok_or("missing server_port")?;
+        .filter(|&p| p > 0)
+        .ok_or("missing or invalid server_port")?;
 
     let protocol = match ob_type {
         "trojan" => ProtocolConfig::Trojan {
@@ -257,7 +276,7 @@ fn parse_outbound(v: &Value) -> Result<NodeConfig, String> {
             min_idle_session: v
                 .get("min_idle_session")
                 .and_then(|x| x.as_u64())
-                .map(|n| n as u32),
+                .and_then(|n| u32::try_from(n).ok()),
         },
         "hysteria2" => {
             let obfs = v.get("obfs").and_then(|o| {
@@ -269,24 +288,27 @@ fn parse_outbound(v: &Value) -> Result<NodeConfig, String> {
                     None
                 }
             });
-            let server_ports = v
-                .get("server_ports")
-                .and_then(|x| x.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|i| i.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let server_ports = match v.get("server_ports") {
+                Some(Value::String(s)) => normalize_port_ranges(s),
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|i| i.as_str())
+                    .flat_map(normalize_port_ranges)
+                    .collect(),
+                _ => Vec::new(),
+            };
             ProtocolConfig::Hysteria2 {
                 password: jstr(v, "password").ok_or("missing password")?.to_string(),
                 server_ports,
                 hop_interval: jduration(v, "hop_interval"),
-                up_mbps: v.get("up_mbps").and_then(|x| x.as_u64()).map(|n| n as u32),
+                up_mbps: v
+                    .get("up_mbps")
+                    .and_then(|x| x.as_u64())
+                    .and_then(|n| u32::try_from(n).ok()),
                 down_mbps: v
                     .get("down_mbps")
                     .and_then(|x| x.as_u64())
-                    .map(|n| n as u32),
+                    .and_then(|n| u32::try_from(n).ok()),
                 obfs,
             }
         }
@@ -308,7 +330,11 @@ fn parse_outbound(v: &Value) -> Result<NodeConfig, String> {
         },
         "vmess" => ProtocolConfig::Vmess {
             uuid: jstr(v, "uuid").ok_or("missing uuid")?.to_string(),
-            alter_id: v.get("alter_id").and_then(|x| x.as_u64()).unwrap_or(0) as u16,
+            alter_id: v
+                .get("alter_id")
+                .and_then(|x| x.as_u64())
+                .and_then(|n| u16::try_from(n).ok())
+                .unwrap_or(0),
             security: jstr(v, "security").unwrap_or("auto").to_string(),
         },
         "shadowsocks" => ProtocolConfig::Shadowsocks {

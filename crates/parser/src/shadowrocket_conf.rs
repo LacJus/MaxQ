@@ -18,6 +18,10 @@ const DANGEROUS_SECTIONS_NORM: &[&str] = &[
     "headerrewrite",
     "maplocal",
     "bodyrewrite",
+    "rewrite",
+    "module",
+    "httprequest",
+    "httpresponse",
 ];
 
 /// Parses a Shadowrocket / Surge INI `.conf` file into a canonical `RawImportBundle`.
@@ -158,7 +162,9 @@ fn parse_proxy_line(line: &str, bundle: &mut RawImportBundle) -> Result<(), Stri
     let host = parts[1].to_string();
     let port = parts[2]
         .parse::<u16>()
-        .map_err(|_| format!("invalid port '{}'", parts[2]))?;
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| format!("invalid port '{}'", parts[2]))?;
 
     let mut kv: HashMap<String, String> = HashMap::new();
     let mut positional: Vec<String> = Vec::new();
@@ -508,6 +514,9 @@ fn parse_rule_line(line: &str) -> Option<RuleEntry> {
     }
 
     let value = parts[1].to_string();
+    if value.is_empty() {
+        return None;
+    }
     let action = parse_action(parts[2]);
     let no_resolve = parts[3..]
         .iter()
@@ -561,7 +570,7 @@ fn parse_or_rule(trimmed: &str) -> Option<RuleEntry> {
                     if let Some(s) = start.take() {
                         let sub = &inner[s..i];
                         let sp: Vec<&str> = sub.split(',').map(|p| p.trim()).collect();
-                        if sp.len() >= 2 {
+                        if sp.len() >= 2 && !sp[1].is_empty() {
                             let st = sp[0].to_ascii_uppercase();
                             let sv = sp[1].to_string();
                             let m = match st.as_str() {

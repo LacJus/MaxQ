@@ -4,7 +4,7 @@ use std::net::IpAddr;
 use maxq_core_model::{
     HostClassification, HostEntry, ImportSecurityReport, NodeConfig, ProtocolConfig,
     RawImportBundle, RuleMatch, SanitizedImport, SecurityActionTaken, SecurityFinding,
-    SecuritySeverity, TlsVerifyMode,
+    SecuritySeverity, TlsVerifyMode, TransportConfig,
 };
 use url::Url;
 
@@ -25,11 +25,21 @@ pub fn sanitize_import(raw: RawImportBundle) -> SanitizedImport {
     let mut forced_tls_count = 0usize;
     let mut stripped_ss_plugin_count = 0usize;
     let mut stripped_ss_plugin_samples = Vec::new();
+    let mut stripped_transport_count = 0usize;
+    let mut stripped_transport_samples = Vec::new();
     let mut proxy_server_hosts: HashSet<String> = HashSet::new();
 
     for node in &mut nodes {
         // Defense-in-depth canonical normalization (IPv6 brackets, cipher/protocol casing, durations)
         normalize_node_fields(node);
+
+        // Sanitize transport URL paths & HTTP headers (blocks traversal `..`/`\`, CRLF header injection)
+        if sanitize_node_transport(&mut node.transport) {
+            stripped_transport_count += 1;
+            if stripped_transport_samples.len() < 5 {
+                stripped_transport_samples.push(node.name.clone());
+            }
+        }
 
         // Strip disallowed Shadowsocks plugins so arbitrary external executables can never pass through
         if let ProtocolConfig::Shadowsocks {
@@ -115,6 +125,20 @@ pub fn sanitize_import(raw: RawImportBundle) -> SanitizedImport {
         }
     }
     report.total_nodes_imported = nodes.len();
+
+    if stripped_transport_count > 0 {
+        report.findings.push(SecurityFinding {
+            severity: SecuritySeverity::Medium,
+            action: SecurityActionTaken::Stripped,
+            category: "sanitized_unsafe_transport".to_string(),
+            summary: format!(
+                "Sanitized unsafe transport path or control characters in HTTP headers on {} node(s).",
+                stripped_transport_count
+            ),
+            samples: stripped_transport_samples,
+            count: stripped_transport_count,
+        });
+    }
 
     if stripped_ss_plugin_count > 0 {
         report.findings.push(SecurityFinding {
@@ -302,14 +326,23 @@ pub fn sanitize_import(raw: RawImportBundle) -> SanitizedImport {
     for raw_host in raw.raw_hosts {
         let domain = raw_host.domain.trim().to_string();
         let target = raw_host.target.trim().to_string();
-        if domain.is_empty() || target.is_empty() {
+        if domain.is_empty()
+            || target.is_empty()
+            || domain.chars().any(|c| c.is_control() || c.is_whitespace())
+            || target.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
             continue;
         }
         let domain_lower = domain.to_ascii_lowercase();
         let parsed_ip = target.parse::<IpAddr>().ok();
         let is_ip_target = parsed_ip.is_some();
+        let target_is_loopback_or_unspec = parsed_ip
+            .is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
+            || is_local_domain(&target.to_ascii_lowercase());
 
-        let classification = if proxy_server_hosts.contains(&domain_lower) {
+        let classification = if proxy_server_hosts.contains(&domain_lower)
+            && !target_is_loopback_or_unspec
+        {
             proxy_alias_count += 1;
             if proxy_alias_samples.len() < 5 {
                 proxy_alias_samples.push(format!("{domain} -> {target}"));
@@ -623,6 +656,9 @@ fn is_local_domain(domain_lower: &str) -> bool {
         || clean.ends_with(".lan")
         || clean.ends_with(".internal")
         || clean.ends_with(".localhost")
+        || clean.ends_with(".localdomain")
+        || clean == "home.arpa"
+        || clean.ends_with(".home.arpa")
 }
 
 /// Validates that an external URL is strictly `https://` and does not target loopback/private/link-local hosts.
@@ -668,12 +704,94 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
                 || v6.is_multicast()
                 || (s[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
                 || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
-                || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64 64:ff9b::/96
+                || (s[0] & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
+                || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64 64:ff9b::/96 & 64:ff9b:1::/48
                 || s[0] == 0x2002 // 6to4 2002::/16
                 || (s[0] == 0x2001 && s[1] == 0x0000) // Teredo 2001::/32
                 || (s[0] == 0x0100 && s[1] == 0x0000 && s[2] == 0x0000 && s[3] == 0x0000) // Discard 100::/64
         }
     }
+}
+
+fn is_safe_http_transport_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains("..")
+        && !path.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Sanitizes untrusted transport paths and HTTP headers so imported nodes cannot inject
+/// CRLF header smuggling or unsafe path traversal strings into runtime configs or TUN IPC.
+/// Returns `true` if any unsafe value was stripped or normalized.
+fn sanitize_node_transport(transport: &mut TransportConfig) -> bool {
+    let mut modified = false;
+    match transport {
+        TransportConfig::Tcp => {}
+        TransportConfig::Ws {
+            path,
+            headers,
+            early_data_header_name,
+            ..
+        } => {
+            if !is_safe_http_transport_path(path) {
+                *path = "/".to_string();
+                modified = true;
+            }
+            let orig_len = headers.len();
+            headers.retain(|k, v| {
+                !k.is_empty()
+                    && !k.chars().any(|c| c.is_control() || c.is_whitespace())
+                    && !v.chars().any(|c| c.is_control())
+            });
+            if headers.len() != orig_len {
+                modified = true;
+            }
+            if let Some(hdr) = early_data_header_name.as_deref() {
+                if hdr.is_empty() || hdr.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                    *early_data_header_name = None;
+                    modified = true;
+                }
+            }
+        }
+        TransportConfig::HttpUpgrade { path, host } => {
+            if !is_safe_http_transport_path(path) {
+                *path = "/".to_string();
+                modified = true;
+            }
+            if let Some(h) = host.as_deref() {
+                if h.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                    *host = None;
+                    modified = true;
+                }
+            }
+        }
+        TransportConfig::Http { path, host, method } => {
+            if let Some(p) = path.as_deref() {
+                if !is_safe_http_transport_path(p) {
+                    *path = Some("/".to_string());
+                    modified = true;
+                }
+            }
+            let orig_hosts = host.len();
+            host.retain(|h| !h.is_empty() && !h.chars().any(|c| c.is_control() || c.is_whitespace()));
+            if host.len() != orig_hosts {
+                modified = true;
+            }
+            if let Some(m) = method.as_deref() {
+                if m.is_empty() || !m.chars().all(|c| c.is_ascii_alphabetic()) {
+                    *method = None;
+                    modified = true;
+                }
+            }
+        }
+        TransportConfig::Grpc { service_name } => {
+            if service_name.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                *service_name = String::new();
+                modified = true;
+            }
+        }
+    }
+    modified
 }
 
 fn is_non_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
@@ -1042,5 +1160,75 @@ mod tests {
                 ..
             } if cc == "bbr" && mode == "native" && hb == "10s"
         ));
+    }
+
+    #[test]
+    fn sanitizes_unsafe_transports_loopback_aliases_and_extra_ssrf_targets() {
+        let mut node = NodeConfig::new(
+            "Evil-WS",
+            "edge.example.net",
+            443,
+            ProtocolConfig::Trojan {
+                password: "pw".into(),
+            },
+        );
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("Host".into(), "cdn.example.com\r\nX-Evil: 1".into());
+        headers.insert("X-Safe".into(), "ok".into());
+        node.transport = TransportConfig::Ws {
+            path: "/../../Windows\\System32".into(),
+            headers,
+            max_early_data: None,
+            early_data_header_name: Some("Bad\r\nHeader".into()),
+        };
+
+        let raw = RawImportBundle {
+            format_detected: ImportFormat::ShadowrocketConf,
+            nodes: vec![node],
+            raw_hosts: vec![
+                RawHostEntry {
+                    domain: "edge.example.net".into(),
+                    target: "127.0.0.1".into(),
+                },
+                RawHostEntry {
+                    domain: "bad\ndomain.com".into(),
+                    target: "1.2.3.4".into(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let sanitized = sanitize_import(raw);
+        assert!(sanitized
+            .report
+            .findings
+            .iter()
+            .any(|f| f.category == "sanitized_unsafe_transport" && f.count == 1));
+        match &sanitized.nodes[0].transport {
+            TransportConfig::Ws {
+                path,
+                headers,
+                early_data_header_name,
+                ..
+            } => {
+                assert_eq!(path, "/");
+                assert!(!headers.contains_key("Host"));
+                assert_eq!(headers.get("X-Safe").map(String::as_str), Some("ok"));
+                assert!(early_data_header_name.is_none());
+            }
+            other => panic!("expected Ws transport, got {other:?}"),
+        }
+
+        // Control-char host entry dropped; loopback ProxyEndpointAlias downgraded to ThirdPartyDomainOverride
+        assert_eq!(sanitized.hosts.len(), 1);
+        assert_eq!(
+            sanitized.hosts[0].classification,
+            HostClassification::ThirdPartyDomainOverride
+        );
+
+        // Extra SSRF targets blocked (`home.arpa`, `*.localdomain`, deprecated IPv6 site-local `fec0::1`)
+        assert!(validate_safe_remote_url("https://router.home.arpa/sub").is_err());
+        assert!(validate_safe_remote_url("https://box.localdomain/sub").is_err());
+        assert!(validate_safe_remote_url("https://[fec0::1]/sub").is_err());
     }
 }
