@@ -314,7 +314,12 @@ pub fn parse_remote_doh_server(raw: &str) -> Result<(String, Option<u16>, Option
         let p = url.port();
         let path_opt = match url.path() {
             "" | "/" => None,
-            p_str => Some(p_str.to_string()),
+            p_str => {
+                if !p_str.starts_with('/') || p_str.contains('\\') || p_str.contains("..") {
+                    return Err("远端 DoH URL 路径非法".into());
+                }
+                Some(p_str.to_string())
+            }
         };
         (h, p, path_opt)
     } else {
@@ -350,7 +355,11 @@ pub fn parse_direct_udp_dns_server(raw: &str) -> Result<(String, Option<u16>), S
     if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("不能包含空白或控制字符".into());
     }
-    let body = trimmed.strip_prefix("udp://").unwrap_or(trimmed);
+    let body = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("udp://") {
+        &trimmed[6..]
+    } else {
+        trimmed
+    };
 
     if let Ok(ip) = body.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
         if ip.is_unspecified() {
@@ -439,8 +448,8 @@ pub fn compile_singbox_v14(input: &CompileInput<'_>) -> Result<CompiledConfig, C
         return Err(CompileError::UnsafeCorsOrigins);
     }
 
-    // Resolve effective ruleset according to RoutingMode and RuleSource, ALWAYS prepending
-    // user-defined custom override rules at the very top in both Rule and Global modes.
+    // Resolve effective ruleset according to RoutingMode and RuleSource, keeping user-defined
+    // custom override rules strictly ahead of local/anti-leak/built-in rules in Rule & Global modes.
     let (base_rules, used_builtin_rules): (&[RuleEntry], bool) = match input.policy.routing_mode {
         RoutingMode::Rule => match input.policy.rule_source {
             RuleSource::BuiltinDefault => (builtin_default_rules(), true),
@@ -455,36 +464,30 @@ pub fn compile_singbox_v14(input: &CompileInput<'_>) -> Result<CompiledConfig, C
         RoutingMode::Global | RoutingMode::Direct => (&[], false),
     };
 
-    let combined_owned: Vec<RuleEntry>;
-    let effective_rules: &[RuleEntry] = match input.policy.routing_mode {
+    let active_custom_rules: &[RuleEntry] = match input.policy.routing_mode {
         RoutingMode::Direct => &[],
-        RoutingMode::Global => &custom_override_rules,
-        RoutingMode::Rule => {
-            if custom_override_rules.is_empty() {
-                base_rules
-            } else {
-                let mut merged =
-                    Vec::with_capacity(custom_override_rules.len() + base_rules.len());
-                merged.extend(custom_override_rules);
-                merged.extend_from_slice(base_rules);
-                combined_owned = merged;
-                &combined_owned
-            }
-        }
+        RoutingMode::Rule | RoutingMode::Global => &custom_override_rules,
     };
 
     // 2. Compile active proxy outbound (enforces Scheme A TLS gate + mandatory TLS + valid endpoint!)
     let proxy_outbound = compile_node_outbound(input.active_node, "proxy")?;
 
-    // 3. Compile DNS section (v1.12+ typed servers, explicit proxy detour, order-preserving rules)
-    let dns_value = build_dns_section(input, effective_rules, &remote_doh, &direct_udp);
+    // 3. Compile DNS section (v1.14 typed servers, CN IP-DoH anti-race, dns-local LAN/Tailscale/WSL2/Docker,
+    //    explicit proxy detour, DoH/DDR canary & HTTPS/SVCB/AAAA leak guards, order-preserving rules)
+    let dns_value = build_dns_section(
+        input,
+        active_custom_rules,
+        base_rules,
+        &remote_doh,
+        &direct_udp,
+    );
 
-    // 4. Compile inbounds (strictly 127.0.0.1 in TUN mode or when !allow_lan; private-CIDR-only TUN exclusions)
+    // 4. Compile inbounds (strictly 127.0.0.1 in TUN mode or when !allow_lan; dual-stack TUN + LAN/Tailscale/WSL2/Docker exclusions)
     let inbounds = build_inbounds(input);
 
-    // 5. Compile route section (v1.11+ rule actions + category-safe order-preserving coalescing)
+    // 5. Compile route section (v1.14 rule actions, DNS hijack, DoT/WebRTC-STUN/QUIC/IPv6 anti-leak guards, coalescing)
     let (route_value, skipped_rules_count, coalesced_route_rules_count) =
-        build_route_section(input, effective_rules);
+        build_route_section(input, active_custom_rules, base_rules);
 
     let config = json!({
         "log": {
@@ -518,6 +521,39 @@ pub fn compile_singbox_v14(input: &CompileInput<'_>) -> Result<CompiledConfig, C
         coalesced_route_rules_count,
         used_builtin_rules,
     })
+}
+
+/// Strictly private/local/Tailscale/WSL2/Docker domain suffixes that MUST resolve via OS local
+/// DNS (`dns-local`) and route `direct` in both Rule and Global modes without leaking externally.
+const LOCAL_INTRANET_DOMAIN_SUFFIXES: &[&str] = &[
+    "local",
+    "lan",
+    "home.arpa",
+    "internal",
+    "localhost",
+    "localdomain",
+    "intranet",
+    "corp",
+    "ts.net",
+    "mshome.net",
+    "docker.internal",
+    "wsl.localhost",
+    "in-addr.arpa",
+    "ip6.arpa",
+];
+
+/// Browser/OS DNS-bypass canary domains rejected in Rule & Global modes:
+/// - `use-application-dns.net`: official Mozilla canary disabling Firefox built-in DoH bypass.
+/// - `_dns.resolver.arpa`: RFC 9462 DDR canary blocking OS/browser auto-upgrade to ISP DoH/DoT.
+const ANTI_BYPASS_DNS_CANARIES: &[&str] = &[
+    "use-application-dns.net",
+    "_dns.resolver.arpa",
+];
+
+/// Mainland China public DNS IPs whose official TLS certificates include IP SANs for DoH
+/// (`https://<ip>/dns-query`), defeating ISP transparent UDP/53 hijacking and DNS racing.
+fn is_cn_ip_doh_capable(ip: &str) -> bool {
+    matches!(ip, "223.5.5.5" | "223.6.6.6" | "1.12.12.12" | "120.53.53.53")
 }
 
 fn generate_random_secret_hex() -> String {
@@ -572,11 +608,15 @@ fn build_inbounds(input: &CompileInput<'_>) -> Vec<Value> {
             "127.0.0.0/8".into(),
             "::1/128".into(),
             "10.0.0.0/8".into(),
+            // Covers WSL2 vEthernet & Docker Desktop bridge networks (`172.16.0.0/12`)
             "172.16.0.0/12".into(),
             "192.168.0.0/16".into(),
             "169.254.0.0/16".into(),
+            // Covers Tailscale IPv4 & MagicDNS `100.100.100.100` (`100.64.0.0/10`)
             "100.64.0.0/10".into(),
             "224.0.0.0/4".into(),
+            "255.255.255.255/32".into(),
+            // Covers Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`) & local IPv6 networks
             "fc00::/7".into(),
             "fe80::/10".into(),
             "ff00::/8".into(),
@@ -595,8 +635,10 @@ fn build_inbounds(input: &CompileInput<'_>) -> Vec<Value> {
                 "198.18.0.1/30",
                 "fdfe:dcba:9876::1/126"
             ],
+            "mtu": 1480,
             "auto_route": true,
             "strict_route": true,
+            "endpoint_independent_nat": true,
             "route_exclude_address": excluded
         }));
     }
@@ -657,9 +699,54 @@ impl DnsDomainBucket {
     }
 }
 
+fn push_dns_domain_rules(
+    rules: &[RuleEntry],
+    dns_rules: &mut Vec<Value>,
+    skip_local_intranet_direct: bool,
+) {
+    let mut dns_bucket = DnsDomainBucket::default();
+    for rule in rules {
+        if matches!(rule.matcher, RuleMatch::Final) {
+            break;
+        }
+        if skip_local_intranet_direct && rule.action == RuleAction::Direct {
+            if let RuleMatch::DomainSuffix(s) = &rule.matcher {
+                let norm = s.trim().trim_start_matches('.').to_ascii_lowercase();
+                if LOCAL_INTRANET_DOMAIN_SUFFIXES.contains(&norm.as_str()) {
+                    continue;
+                }
+            }
+        }
+        let is_domain_rule = matches!(
+            rule.matcher,
+            RuleMatch::Domain(_) | RuleMatch::DomainSuffix(_) | RuleMatch::DomainKeyword(_)
+        );
+        if !is_domain_rule {
+            continue;
+        }
+        let norm_action = match &rule.action {
+            RuleAction::Direct => RuleAction::Direct,
+            RuleAction::Reject => RuleAction::Reject,
+            RuleAction::Proxy | RuleAction::Group(_) => RuleAction::Proxy,
+        };
+        if dns_bucket.action.as_ref() != Some(&norm_action) {
+            dns_bucket.flush_into(dns_rules);
+            dns_bucket.action = Some(norm_action);
+        }
+        match &rule.matcher {
+            RuleMatch::Domain(d) => dns_bucket.domains.push(d.clone()),
+            RuleMatch::DomainSuffix(s) => dns_bucket.domain_suffixes.push(s.clone()),
+            RuleMatch::DomainKeyword(k) => dns_bucket.domain_keywords.push(k.clone()),
+            _ => {}
+        }
+    }
+    dns_bucket.flush_into(dns_rules);
+}
+
 fn build_dns_section(
     input: &CompileInput<'_>,
-    effective_rules: &[RuleEntry],
+    custom_rules: &[RuleEntry],
+    base_rules: &[RuleEntry],
     remote_doh: &(String, Option<u16>, Option<String>),
     direct_udp: &(String, Option<u16>),
 ) -> Value {
@@ -680,15 +767,39 @@ fn build_dns_section(
     }
     remote_srv.insert("detour".into(), json!("proxy"));
 
+    // Upgrade known CN IP-SAN DoH resolvers (`223.5.5.5`, `223.6.6.6`, `1.12.12.12`, `120.53.53.53`)
+    // to encrypted direct DoH unless the user explicitly requested `udp://` or a custom port,
+    // eliminating Mainland China ISP transparent UDP/53 hijacking & DNS racing while preserving CN GeoDNS.
+    let explicit_udp = input
+        .policy
+        .direct_dns_server
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("udp://");
+    let use_cn_ip_doh = !explicit_udp && direct_udp.1.is_none() && is_cn_ip_doh_capable(&direct_udp.0);
     let mut direct_srv = Map::new();
-    direct_srv.insert("type".into(), json!("udp"));
-    direct_srv.insert("tag".into(), json!("dns-direct"));
-    direct_srv.insert("server".into(), json!(direct_udp.0));
-    if let Some(port) = direct_udp.1 {
-        direct_srv.insert("server_port".into(), json!(port));
+    if use_cn_ip_doh {
+        direct_srv.insert("type".into(), json!("https"));
+        direct_srv.insert("tag".into(), json!("dns-direct"));
+        direct_srv.insert("server".into(), json!(direct_udp.0));
+        direct_srv.insert("path".into(), json!("/dns-query"));
+    } else {
+        direct_srv.insert("type".into(), json!("udp"));
+        direct_srv.insert("tag".into(), json!("dns-direct"));
+        direct_srv.insert("server".into(), json!(direct_udp.0));
+        if let Some(port) = direct_udp.1 {
+            direct_srv.insert("server_port".into(), json!(port));
+        }
     }
 
-    let mut servers = vec![Value::Object(remote_srv), Value::Object(direct_srv)];
+    // Local OS resolver strictly scoped to LAN / Tailscale / WSL2 / Docker / intranet suffixes
+    // (never receives public domains so zero ISP DNS leak or racing).
+    let local_srv = json!({
+        "type": "local",
+        "tag": "dns-local"
+    });
+
+    let mut servers = vec![Value::Object(remote_srv), Value::Object(direct_srv), local_srv];
 
     // Add ONLY explicitly approved non-ProxyEndpointAlias exact-domain IP hosts into global dns-hosts (H-5)
     let mut predefined: BTreeMap<String, Value> = BTreeMap::new();
@@ -715,53 +826,53 @@ fn build_dns_section(
         }));
     }
 
+    // Always resolve the active proxy node's own hostname via `dns-direct` ahead of AAAA/SVCB rejects
+    // and split rules so dialing a pure-IPv6 or non-CN proxy hostname never loops or self-locks.
+    let proxy_host = strip_host_brackets(input.active_node.effective_dial_server());
+    if !proxy_host.is_empty() && proxy_host.parse::<IpAddr>().is_err() {
+        dns_rules.push(json!({
+            "domain": [proxy_host],
+            "server": "dns-direct"
+        }));
+    }
+
+    // In Rule & Global modes, reject Firefox DoH & RFC 9462 DDR bypass canaries so browsers/OS
+    // cannot silently bypass MaxQ Split-DNS via ISP DoH/DoT auto-discovery.
+    if input.policy.routing_mode != RoutingMode::Direct {
+        dns_rules.push(json!({
+            "domain": ANTI_BYPASS_DNS_CANARIES,
+            "action": "reject"
+        }));
+    }
+
     if input.policy.ipv6_mode == Ipv6Policy::BlockToPreventLeak {
-        // Allow resolving the active proxy node's own hostname via dns-direct ahead of the AAAA reject rule
-        // (paired with route.default_domain_resolver.strategy = "prefer_ipv4" to avoid pure-IPv6 self-lock
-        // while complying with sing-box v1.14's removal of per-DNS-rule `strategy`).
-        let proxy_host = strip_host_brackets(input.active_node.effective_dial_server());
-        if !proxy_host.is_empty() && proxy_host.parse::<IpAddr>().is_err() {
-            dns_rules.push(json!({
-                "domain": [proxy_host],
-                "server": "dns-direct"
-            }));
-        }
         dns_rules.push(json!({
             "query_type": ["AAAA"],
             "action": "reject"
         }));
     }
 
-    // Order-preserving DNS domain rules so preceding PROXY/REJECT rules are never leaked to dns-direct (H-2)
-    let mut dns_bucket = DnsDomainBucket::default();
-    for rule in effective_rules {
-        if matches!(rule.matcher, RuleMatch::Final) {
-            break;
-        }
-        let is_domain_rule = matches!(
-            rule.matcher,
-            RuleMatch::Domain(_) | RuleMatch::DomainSuffix(_) | RuleMatch::DomainKeyword(_)
-        );
-        if !is_domain_rule {
-            continue;
-        }
-        let norm_action = match &rule.action {
-            RuleAction::Direct => RuleAction::Direct,
-            RuleAction::Reject => RuleAction::Reject,
-            RuleAction::Proxy | RuleAction::Group(_) => RuleAction::Proxy,
-        };
-        if dns_bucket.action.as_ref() != Some(&norm_action) {
-            dns_bucket.flush_into(&mut dns_rules);
-            dns_bucket.action = Some(norm_action);
-        }
-        match &rule.matcher {
-            RuleMatch::Domain(d) => dns_bucket.domains.push(d.clone()),
-            RuleMatch::DomainSuffix(s) => dns_bucket.domain_suffixes.push(s.clone()),
-            RuleMatch::DomainKeyword(k) => dns_bucket.domain_keywords.push(k.clone()),
-            _ => {}
-        }
+    // Reject HTTPS (65) / SVCB (64) resource records in Rule & Global modes to stop browsers from
+    // acting on IPv6 hints or HTTP/3 QUIC ALPN hints that bypass TCP/IPv4 anti-leak rules.
+    if input.policy.routing_mode != RoutingMode::Direct {
+        dns_rules.push(json!({
+            "query_type": ["HTTPS", "SVCB"],
+            "action": "reject"
+        }));
     }
-    dns_bucket.flush_into(&mut dns_rules);
+
+    // User-defined custom override domain rules stay ahead of built-in local/split rules.
+    push_dns_domain_rules(custom_rules, &mut dns_rules, false);
+
+    // Strictly route LAN / Tailscale (`*.ts.net`) / WSL2 (`*.mshome.net`, `*.wsl.localhost`) /
+    // Docker (`*.docker.internal`) suffixes to `dns-local` in ALL modes so internal names never leak.
+    dns_rules.push(json!({
+        "domain_suffix": LOCAL_INTRANET_DOMAIN_SUFFIXES,
+        "server": "dns-local"
+    }));
+
+    // Order-preserving DNS domain rules so preceding PROXY/REJECT rules are never leaked to dns-direct (H-2)
+    push_dns_domain_rules(base_rules, &mut dns_rules, true);
 
     let dns_final = match input.policy.routing_mode {
         RoutingMode::Direct => "dns-direct",
@@ -772,6 +883,7 @@ fn build_dns_section(
     dns_obj.insert("servers".into(), Value::Array(servers));
     dns_obj.insert("rules".into(), Value::Array(dns_rules));
     dns_obj.insert("final".into(), json!(dns_final));
+    dns_obj.insert("reverse_mapping".into(), json!(true));
     match input.policy.ipv6_mode {
         Ipv6Policy::BlockToPreventLeak => {
             dns_obj.insert("strategy".into(), json!("ipv4_only"));
@@ -834,7 +946,7 @@ impl CoalescedRuleBucket {
 
         // In sing-box v1.14, ip_cidr rules do NOT implicitly resolve domain targets from mixed-in
         // unless preceded by an explicit `resolve` action. Emit one `resolve` via `dns-remote`
-        // right before the first non-`no-resolve` IP-CIDR group in Rule mode (zero ISP DNS leak!).
+        // right before the first non-`no-resolve` IP-CIDR group in Rule/Global modes (zero ISP DNS leak!).
         if cat == Some(MatcherCategory::IpCidrGroup)
             && !no_resolve
             && !*emitted_resolve_action
@@ -891,38 +1003,23 @@ fn apply_route_action(obj: &mut Map<String, Value>, action: &RuleAction) {
     }
 }
 
-fn build_route_section(
-    input: &CompileInput<'_>,
-    effective_rules: &[RuleEntry],
-) -> (Value, usize, usize) {
-    let mut route_rules = vec![
-        json!({ "action": "sniff" }),
-        json!({ "protocol": "dns", "action": "hijack-dns" }),
-        json!({ "ip_is_private": true, "outbound": "direct" }),
-    ];
-
-    if input.policy.ipv6_mode == Ipv6Policy::BlockToPreventLeak {
-        route_rules.push(json!({
-            "ip_version": 6,
-            "action": "reject"
-        }));
-    }
-
-    let mut final_outbound = match input.policy.routing_mode {
-        RoutingMode::Direct => "direct",
-        RoutingMode::Rule | RoutingMode::Global => "proxy",
-    };
-    let mut final_is_reject = false;
-    let mut skipped_rules = 0usize;
-    let mut emitted_resolve_action = false;
+fn append_coalesced_route_rules(
+    rules: &[RuleEntry],
+    route_rules: &mut Vec<Value>,
+    emitted_resolve_action: &mut bool,
+    routing_mode: RoutingMode,
+    skipped_rules: &mut usize,
+    final_outbound: &mut &'static str,
+    final_is_reject: &mut bool,
+) {
     let mut bucket = CoalescedRuleBucket::default();
 
-    for rule in effective_rules {
+    for rule in rules {
         if matches!(rule.matcher, RuleMatch::Final) {
             match rule.action {
-                RuleAction::Direct => final_outbound = "direct",
-                RuleAction::Reject => final_is_reject = true,
-                RuleAction::Proxy | RuleAction::Group(_) => final_outbound = "proxy",
+                RuleAction::Direct => *final_outbound = "direct",
+                RuleAction::Reject => *final_is_reject = true,
+                RuleAction::Proxy | RuleAction::Group(_) => *final_outbound = "proxy",
             }
             // Stop processing any trailing rules after FINAL (M-4)
             break;
@@ -949,11 +1046,7 @@ fn build_route_section(
                 || bucket.category != Some(cat)
                 || bucket.no_resolve != rule_no_resolve
             {
-                bucket.flush_into(
-                    &mut route_rules,
-                    &mut emitted_resolve_action,
-                    input.policy.routing_mode,
-                );
+                bucket.flush_into(route_rules, emitted_resolve_action, routing_mode);
                 bucket.action = Some(rule.action.clone());
                 bucket.category = Some(cat);
                 bucket.no_resolve = rule_no_resolve;
@@ -966,7 +1059,7 @@ fn build_route_section(
                     if is_valid_cidr_like(c) {
                         bucket.ip_cidrs.push(c.clone());
                     } else {
-                        skipped_rules += 1;
+                        *skipped_rules += 1;
                     }
                 }
                 RuleMatch::ProcessName(p) => bucket.process_names.push(p.clone()),
@@ -980,13 +1073,9 @@ fn build_route_section(
                 let compiled_subs: Vec<Value> =
                     subs.iter().filter_map(compile_simple_matcher).collect();
                 if compiled_subs.is_empty() {
-                    skipped_rules += 1;
+                    *skipped_rules += 1;
                 } else {
-                    bucket.flush_into(
-                        &mut route_rules,
-                        &mut emitted_resolve_action,
-                        input.policy.routing_mode,
-                    );
+                    bucket.flush_into(route_rules, emitted_resolve_action, routing_mode);
                     let mut obj = Map::new();
                     obj.insert("type".into(), json!("logical"));
                     obj.insert("mode".into(), json!("or"));
@@ -996,17 +1085,101 @@ fn build_route_section(
                 }
             }
             RuleMatch::GeoIp(_) | RuleMatch::RuleSet(_) | RuleMatch::Unsupported { .. } => {
-                skipped_rules += 1;
+                *skipped_rules += 1;
             }
             _ => {}
         }
     }
 
-    bucket.flush_into(
-        &mut route_rules,
-        &mut emitted_resolve_action,
-        input.policy.routing_mode,
-    );
+    bucket.flush_into(route_rules, emitted_resolve_action, routing_mode);
+}
+
+fn build_route_section(
+    input: &CompileInput<'_>,
+    custom_rules: &[RuleEntry],
+    base_rules: &[RuleEntry],
+) -> (Value, usize, usize) {
+    let mut route_rules = vec![
+        // 1. Sniff TLS SNI, HTTP Host, DNS, QUIC, and STUN headers for leak-proof routing
+        json!({ "action": "sniff", "timeout": "300ms" }),
+        // 2. Capture BOTH sniffed DNS and raw TCP/UDP port 53 into MaxQ Split-DNS (anti DNS race)
+        json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                { "protocol": "dns" },
+                { "port": 53 }
+            ],
+            "action": "hijack-dns"
+        }),
+        // 3. Always direct private/LAN/Tailscale/WSL2/Docker/local-IPv6 traffic
+        json!({ "ip_is_private": true, "outbound": "direct" }),
+    ];
+
+    // 4. Under BlockToPreventLeak, block all remaining public IPv6 traffic so IPv6 cannot bypass
+    //    IPv4-only proxy nodes or leak real ISP IPv6 addresses.
+    if input.policy.ipv6_mode == Ipv6Policy::BlockToPreventLeak {
+        route_rules.push(json!({
+            "ip_version": 6,
+            "action": "reject"
+        }));
+    }
+
+    let mut final_outbound = match input.policy.routing_mode {
+        RoutingMode::Direct => "direct",
+        RoutingMode::Rule | RoutingMode::Global => "proxy",
+    };
+    let mut final_is_reject = false;
+    let mut skipped_rules = 0usize;
+    let mut emitted_resolve_action = false;
+
+    // 5. User top-priority custom override rules (always take precedence over anti-leak & built-in rules)
+    if !custom_rules.is_empty() {
+        append_coalesced_route_rules(
+            custom_rules,
+            &mut route_rules,
+            &mut emitted_resolve_action,
+            input.policy.routing_mode,
+            &mut skipped_rules,
+            &mut final_outbound,
+            &mut final_is_reject,
+        );
+    }
+
+    // 6. In Rule & Global modes:
+    //    (a) Keep LAN / Tailscale / WSL2 / Docker hostnames strictly direct (even in Global mode!)
+    //    (b) Reject DoT (port 853), WebRTC STUN (`protocol: stun` & UDP 3478/5349/19302),
+    //        and QUIC (`protocol: quic` & UDP 443) to eliminate DNS-bypass, WebRTC real-IP leaks,
+    //        and QUIC-over-proxy stalls while forcing clean TCP/HTTP2 fallback.
+    if input.policy.routing_mode != RoutingMode::Direct {
+        route_rules.push(json!({
+            "domain_suffix": LOCAL_INTRANET_DOMAIN_SUFFIXES,
+            "outbound": "direct"
+        }));
+        route_rules.push(json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                { "port": 853 },
+                { "protocol": ["stun", "quic"] },
+                { "network": "udp", "port": [443, 3478, 5349, 19302] }
+            ],
+            "action": "reject"
+        }));
+    }
+
+    // 7. Built-in or profile split-routing rules (category-safe order-preserving coalescing)
+    if !base_rules.is_empty() {
+        append_coalesced_route_rules(
+            base_rules,
+            &mut route_rules,
+            &mut emitted_resolve_action,
+            input.policy.routing_mode,
+            &mut skipped_rules,
+            &mut final_outbound,
+            &mut final_is_reject,
+        );
+    }
 
     // Handle `FINAL,REJECT` cleanly via catch-all reject rule (M-4)
     if final_is_reject {

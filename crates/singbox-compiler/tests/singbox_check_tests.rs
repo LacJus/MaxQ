@@ -651,3 +651,319 @@ fn custom_override_rules_prepend_in_rule_and_global_modes_and_pass_tun_and_singb
     assert!(err.contains("第 2 行"), "unexpected error message: {err}");
 }
 
+#[test]
+fn mainland_china_antileak_tun_split_dns_and_default_rules_pass_singbox_and_validator() {
+    use maxq_core_model::{ProxyMode, RoutingMode};
+    use maxq_singbox_compiler::builtin_default_rules;
+
+    // 1. Verify built-in default_rules.conf content & ordering (CN direct + LAN/Tailscale/WSL2/Docker vs overseas AI/dev proxy)
+    let builtin = builtin_default_rules();
+    let find_first_suffix_action = |needle: &str| -> Option<(usize, &RuleAction)> {
+        builtin.iter().enumerate().find_map(|(idx, r)| match &r.matcher {
+            RuleMatch::DomainSuffix(s) if s.eq_ignore_ascii_case(needle) => Some((idx, &r.action)),
+            _ => None,
+        })
+    };
+
+    for cn_or_local in [
+        "deepseek.com",
+        "douyin.com",
+        "xiaohongshu.com",
+        "icbc.com.cn",
+        "12306.cn",
+        "mihoyo.com",
+        "gov.cn",
+        "edu.cn",
+        "msftconnecttest.com",
+        "ts.net",
+        "mshome.net",
+        "docker.internal",
+        "wsl.localhost",
+    ] {
+        let (_, action) = find_first_suffix_action(cn_or_local)
+            .unwrap_or_else(|| panic!("expected built-in DIRECT suffix `{cn_or_local}`"));
+        assert_eq!(
+            *action,
+            RuleAction::Direct,
+            "`{cn_or_local}` must be DIRECT in default_rules.conf"
+        );
+    }
+
+    let (cn_tld_idx, cn_tld_action) =
+        find_first_suffix_action("cn").expect("DOMAIN-SUFFIX,cn,DIRECT catch-all must exist");
+    assert_eq!(*cn_tld_action, RuleAction::Direct);
+
+    for overseas in ["cursor.com", "openai.com", "claude.ai", "anthropic.com", "github.com"] {
+        let (idx, action) = find_first_suffix_action(overseas)
+            .unwrap_or_else(|| panic!("expected built-in PROXY suffix `{overseas}`"));
+        assert_eq!(
+            *action,
+            RuleAction::Proxy,
+            "`{overseas}` must be PROXY in default_rules.conf"
+        );
+        assert!(
+            idx < cn_tld_idx,
+            "PROXY suffix `{overseas}` must appear before `DOMAIN-SUFFIX,cn,DIRECT`"
+        );
+    }
+
+    let trojan_link =
+        "trojan://secretpass@edge.example.com:443?sni=edge.example.com#CN-AntiLeak-Test";
+    let sanitized = sanitize_import(parse_input(trojan_link).unwrap());
+
+    // 2. Rule mode + TUN + default CN IP-DoH (`223.5.5.5`) + custom override rule
+    let policy = RuntimePolicy {
+        proxy_mode: ProxyMode::Tun,
+        routing_mode: RoutingMode::Rule,
+        ipv6_mode: Ipv6Policy::BlockToPreventLeak,
+        direct_dns_server: "223.5.5.5".into(),
+        custom_rules: vec!["PROCESS-NAME,tailscaled.exe,DIRECT".into()],
+        ..Default::default()
+    };
+
+    let compiled_rule = compile_singbox_v14(&CompileInput {
+        active_node: &sanitized.nodes[0],
+        rules: &[],
+        general: &GeneralSettings::default(),
+        approved_hosts: &[],
+        policy: &policy,
+    })
+    .expect("Rule mode TUN anti-leak config must compile");
+
+    assert_eq!(
+        compiled_rule.skipped_rules_count, 0,
+        "default_rules.conf must have zero skipped/unsupported rules"
+    );
+
+    // 2a. TUN inbound parameters
+    let tun = &compiled_rule.json["inbounds"][1];
+    assert_eq!(tun["type"], "tun");
+    assert_eq!(tun["mtu"], 1480);
+    assert_eq!(tun["auto_route"], true);
+    assert_eq!(tun["strict_route"], true);
+    assert_eq!(tun["endpoint_independent_nat"], true);
+    assert_eq!(
+        tun["address"],
+        serde_json::json!(["198.18.0.1/30", "fdfe:dcba:9876::1/126"])
+    );
+    let excluded = tun["route_exclude_address"].as_array().unwrap();
+    for required in [
+        "127.0.0.0/8",
+        "::1/128",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "255.255.255.255/32",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+    ] {
+        assert!(
+            excluded.iter().any(|v| v == required),
+            "TUN route_exclude_address missing `{required}`"
+        );
+    }
+
+    // 2b. DNS anti-race (CN IP-DoH), dns-local, reverse_mapping, canaries, HTTPS/SVCB & AAAA rejects
+    let dns = &compiled_rule.json["dns"];
+    assert_eq!(dns["reverse_mapping"], true);
+    assert!(
+        dns.get("independent_cache").is_none(),
+        "deprecated dns.independent_cache must not be emitted in sing-box v1.14"
+    );
+    let dns_servers = dns["servers"].as_array().unwrap();
+    let dns_direct = dns_servers
+        .iter()
+        .find(|s| s["tag"] == "dns-direct")
+        .expect("dns-direct server must exist");
+    assert_eq!(dns_direct["type"], "https");
+    assert_eq!(dns_direct["server"], "223.5.5.5");
+    assert_eq!(dns_direct["path"], "/dns-query");
+    let dns_local = dns_servers
+        .iter()
+        .find(|s| s["tag"] == "dns-local")
+        .expect("dns-local server must exist");
+    assert_eq!(dns_local["type"], "local");
+
+    let dns_rules = dns["rules"].as_array().unwrap();
+    assert!(
+        dns_rules.iter().any(|r| {
+            r.get("domain")
+                == Some(&serde_json::json!([
+                    "use-application-dns.net",
+                    "_dns.resolver.arpa"
+                ]))
+                && r["action"] == "reject"
+        }),
+        "anti-bypass DNS canaries must be rejected in Rule mode"
+    );
+    assert!(
+        dns_rules.iter().any(|r| {
+            r.get("query_type") == Some(&serde_json::json!(["HTTPS", "SVCB"]))
+                && r["action"] == "reject"
+        }),
+        "HTTPS/SVCB DNS queries must be rejected in Rule mode"
+    );
+    assert!(
+        dns_rules.iter().any(|r| {
+            r.get("query_type") == Some(&serde_json::json!(["AAAA"]))
+                && r["action"] == "reject"
+        }),
+        "AAAA DNS queries must be rejected under BlockToPreventLeak"
+    );
+    assert!(
+        dns_rules.iter().any(|r| {
+            r["server"] == "dns-local"
+                && r["domain_suffix"]
+                    .as_array()
+                    .is_some_and(|arr| {
+                        arr.iter().any(|v| v == "ts.net")
+                            && arr.iter().any(|v| v == "mshome.net")
+                            && arr.iter().any(|v| v == "docker.internal")
+                            && arr.iter().any(|v| v == "wsl.localhost")
+                    })
+        }),
+        "dns-local must route LAN/Tailscale/WSL2/Docker suffixes"
+    );
+
+    // 2c. Route anti-leak ordering: sniff -> hijack-dns (OR) -> ip_is_private -> ip_version:6 -> custom -> local direct -> anti-leak reject
+    let rrules = compiled_rule.json["route"]["rules"].as_array().unwrap();
+    assert_eq!(
+        rrules[0],
+        serde_json::json!({ "action": "sniff", "timeout": "300ms" })
+    );
+    assert_eq!(
+        rrules[1],
+        serde_json::json!({
+            "type": "logical",
+            "mode": "or",
+            "rules": [
+                { "protocol": "dns" },
+                { "port": 53 }
+            ],
+            "action": "hijack-dns"
+        })
+    );
+    assert_eq!(
+        rrules[2],
+        serde_json::json!({ "ip_is_private": true, "outbound": "direct" })
+    );
+    assert_eq!(
+        rrules[3],
+        serde_json::json!({ "ip_version": 6, "action": "reject" })
+    );
+    let custom_idx = rrules
+        .iter()
+        .position(|r| {
+            r.get("process_name") == Some(&serde_json::json!(["tailscaled.exe"]))
+                && r["outbound"] == "direct"
+        })
+        .expect("custom override rule must be present");
+    let local_route_idx = rrules
+        .iter()
+        .position(|r| {
+            r["outbound"] == "direct"
+                && r.get("domain_suffix")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| a.iter().any(|x| x == "ts.net"))
+        })
+        .expect("local intranet direct route rule must exist");
+    let antileak_reject_idx = rrules
+        .iter()
+        .position(|r| {
+            r.get("type") == Some(&serde_json::json!("logical"))
+                && r.get("action") == Some(&serde_json::json!("reject"))
+                && r.get("rules")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|subs| {
+                        subs.iter().any(|s| s == &serde_json::json!({ "port": 853 }))
+                            && subs.iter().any(|s| {
+                                s == &serde_json::json!({ "protocol": ["stun", "quic"] })
+                            })
+                            && subs.iter().any(|s| {
+                                s == &serde_json::json!({
+                                    "network": "udp",
+                                    "port": [443, 3478, 5349, 19302]
+                                })
+                            })
+                    })
+        })
+        .expect("DoT/STUN/QUIC anti-leak reject rule must exist");
+    assert!(
+        custom_idx < local_route_idx && local_route_idx < antileak_reject_idx,
+        "ordering must be custom_rules ({custom_idx}) < local_direct ({local_route_idx}) < antileak_reject ({antileak_reject_idx})"
+    );
+
+    let rule_cfg_str = serde_json::to_string(&compiled_rule.json).unwrap();
+    maxq_win_service::validator::validate_service_config(&rule_cfg_str)
+        .expect("Rule mode anti-leak TUN config must pass win-service validator");
+    verify_with_real_singbox(&compiled_rule.json, "cn_antileak_rule_tun");
+
+    // 3. Explicit `udp://223.5.5.5`, `UDP://223.5.5.5`, custom port `223.5.5.5:53`, and `119.29.29.29` keep `type: "udp"`;
+    //    bare `1.12.12.12` upgrades to CN IP-DoH `type: "https"`.
+    for (direct_spec, expected_type) in [
+        ("1.12.12.12", "https"),
+        ("udp://223.5.5.5", "udp"),
+        ("UDP://223.5.5.5", "udp"),
+        ("223.5.5.5:53", "udp"),
+        ("119.29.29.29", "udp"),
+    ] {
+        let mut p = policy.clone();
+        p.direct_dns_server = direct_spec.into();
+        let c = compile_singbox_v14(&CompileInput {
+            active_node: &sanitized.nodes[0],
+            rules: &[],
+            general: &GeneralSettings::default(),
+            approved_hosts: &[],
+            policy: &p,
+        })
+        .unwrap_or_else(|e| panic!("compile failed for direct_dns_server={direct_spec}: {e}"));
+        let srv = c.json["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["tag"] == "dns-direct")
+            .unwrap();
+        assert_eq!(
+            srv["type"], expected_type,
+            "direct_dns_server `{direct_spec}` should compile to `{expected_type}`"
+        );
+        maxq_win_service::validator::validate_service_config(&serde_json::to_string(&c.json).unwrap())
+            .expect("TUN config with direct_dns_server variant must pass win-service validator");
+    }
+
+    // 4. Direct mode omits anti-bypass DNS rejects and DoT/STUN/QUIC route rejects
+    let mut direct_policy = policy.clone();
+    direct_policy.routing_mode = RoutingMode::Direct;
+    let compiled_direct = compile_singbox_v14(&CompileInput {
+        active_node: &sanitized.nodes[0],
+        rules: &[],
+        general: &GeneralSettings::default(),
+        approved_hosts: &[],
+        policy: &direct_policy,
+    })
+    .unwrap();
+    let direct_dns_rules = compiled_direct.json["dns"]["rules"].as_array().unwrap();
+    assert!(
+        !direct_dns_rules
+            .iter()
+            .any(|r| r.get("query_type") == Some(&serde_json::json!(["HTTPS", "SVCB"]))),
+        "Direct mode must not reject HTTPS/SVCB"
+    );
+    let direct_route_rules = compiled_direct.json["route"]["rules"].as_array().unwrap();
+    assert!(
+        !direct_route_rules
+            .iter()
+            .any(|r| r.get("type") == Some(&serde_json::json!("logical"))
+                && r.get("action") == Some(&serde_json::json!("reject"))),
+        "Direct mode must not emit DoT/STUN/QUIC route reject"
+    );
+    maxq_win_service::validator::validate_service_config(
+        &serde_json::to_string(&compiled_direct.json).unwrap(),
+    )
+    .expect("Direct mode TUN config must pass win-service validator");
+    verify_with_real_singbox(&compiled_direct.json, "cn_antileak_direct_tun");
+}
+
+
