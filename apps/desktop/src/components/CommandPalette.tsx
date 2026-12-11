@@ -49,7 +49,7 @@ export function CommandPalette({
       {
         id: "route-rule",
         group: "快捷操作",
-        label: "切换路由模式：规则分流（内置 8,581 条规则）",
+        label: "切换路由模式：规则分流（内置 8,582 条规则）",
         hint: "Rule",
         icon: "route",
         run: () => onSwitchRouting("rule"),

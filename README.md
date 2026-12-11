@@ -23,7 +23,7 @@ MaxQ 是一款基于 **Rust + Tauri v2 + React 19** 构建的 Windows 安全优�
 ### 2. 加固 Windows TUN 服务 & 零残留系统代理
 - **独立按需提权 TUN 服务（`MaxQTunService`）**：
   - GUI 始终以标准低权限用户运行；系统代理模式全程无需管理员权限；
-  - TUN 模式通过 SDDL 锁定 Named Pipe（禁远程连接、剥离管道抢注位）、规范化调用方进程路径与 SHA-256 绑定、`SetNamedSecurityInfoW` 原子锁定 `Owner = SYSTEM` + 保护态 DACL（拒绝符号链接/硬链接）、`sing-box.exe` 硬编码 SHA-256 启动核验及严格 JSON 配置白名单，系统性防范 Windows 代理客户端常见本地提权（LPE）风险。
+  - TUN 模式通过 SDDL 锁定 Named Pipe（禁远程连接、剥离管道抢注位）、规范化调用方进程路径与 SHA-256 绑定、句柄级 `SetSecurityInfo` 原子锁定 `Owner = SYSTEM` + 保护态 DACL（消除 TOCTOU 与预占句柄劫持，拒绝符号链接/硬链接）、`sing-box.exe` 硬编码 SHA-256 启动核验及严格 JSON 配置白名单，系统性防范 Windows 代理客户端常见本地提权（LPE）风险。
 - **防断网系统代理与完整生命周期闭环**：
   - 使用官方 WinINet `InternetSetOptionW(PER_CONNECTION_OPTION)` 原子同步注册表与 `DefaultConnectionSettings`，完整保留企业 PAC / WPAD 标志位；
   - 用户态与 TUN 子进程均托管于 Windows **Job Object**（`KILL_ON_JOB_CLOSE`），崩溃自动关闭系统代理自愈；
@@ -31,7 +31,7 @@ MaxQ 是一款基于 **Rust + Tauri v2 + React 19** 构建的 Windows 安全优�
 
 ### 3. 全协议兼容与精准分流
 - **7 大主流协议深度归一化**：支持 `VLESS`（含 Reality / Vision）、`Trojan`、`VMess`、`AnyTLS`、`Hysteria2`（含 Salamander 混淆与端口跳跃）、`TUIC v5`、`Shadowsocks`；全格式支持 `ws` / `grpc` / `httpupgrade` 传输层，自动规避 QUIC 协议误开 uTLS、Shadowrocket 方言字段差异与 IPv6 方括号边界。
-- **开箱即用分流引擎**：内置 **8,581 条** 脱敏默认分流规则（国内直连域名 + CN IP-CIDR + 海外代理），支持 **规则 / 全局 / 直连** 一键热切换，TUN 网段采用 RFC 2544 `198.18.0.1/30` 避让 Docker / WSL2 与 Tailscale。
+- **开箱即用防泄漏分流引擎**：内置 **8,582 条** 零遮蔽中国大陆分流规则（国内高频应用/国产 AI/镜像站直连 + APNIC CN IP-CIDR + 海外 AI/开发服务代理），配合直连加密 DoH 防运营商抢答、`dns-local` 内网解析隔离与 DoT/WebRTC/QUIC/IPv6 防旁路体系，支持 **规则 / 全局 / 直连** 一键热切换与全局置顶自定义规则，TUN 网段采用 RFC 2544 `198.18.0.1/30` 完整避让 Docker / WSL2 与 Tailscale。
 
 ### 4. 灵动体验与低静默占用
 - **实时遥测与星轨雷达**：Rust 侧直连回环 Clash API（32 字节随机 Bearer Secret，WebView 零密钥暴露），提供实时上下行波形、Max-Q 动压指数、活跃连接流与并发星轨测速。
@@ -60,7 +60,7 @@ MaxQ/
 │   ├── parser/            # 7 协议分享链 + Shadowrocket .conf + Clash YAML + sing-box JSON 解析与归一化
 │   ├── sanitizer/         # 危险段强剥离、[Host] 隔离、Scheme A 安全降级与 SSRF 校验
 │   ├── cert-probe/        # 纯 Rust rustls / quinn + Hysteria2 Salamander 无 Schannel 证书探测
-│   ├── singbox-compiler/  # sing-box v1.14+ 零警告编译器 + 内置 8,581 条脱敏分流规则
+│   ├── singbox-compiler/  # sing-box v1.14+ 零警告编译器 + 内置 8,582 条零遮蔽分流规则
 │   ├── storage/           # SQLite WAL 本地信任库（Profiles / Nodes / Trust Vault）
 │   ├── core-runtime/      # sing-box 进程托管、Job Object、WinINet 系统代理与 TUN IPC 客户端
 │   ├── win-service/       # 加固 Windows LocalSystem TUN 服务（maxq-service.exe）
@@ -81,7 +81,7 @@ MaxQ/
 ### 常用命令
 
 ```bash
-# 运行全部 Rust 核心单元与真实 sing-box v1.14.4 集成测试（58 项）
+# 运行全部 Rust 核心单元与真实 sing-box v1.14.4 集成测试（64 项）
 cargo test --workspace
 
 # 编译前端静态资源
